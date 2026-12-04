@@ -1,7 +1,6 @@
 // lib/screens/listener/listener_profile_screen.dart
 
 import 'package:flutter/material.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';

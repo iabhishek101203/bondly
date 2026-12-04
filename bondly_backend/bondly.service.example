@@ -1,0 +1,30 @@
+# systemd service file for Bondly backend
+# Place at: /etc/systemd/system/bondly.service
+# Then:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable bondly
+#   sudo systemctl start bondly
+#   sudo systemctl status bondly
+
+[Unit]
+Description=Bondly Django Backend (Gunicorn)
+After=network.target
+
+[Service]
+Type=notify
+User=ubuntu
+Group=www-data
+WorkingDirectory=/home/ubuntu/bondly_backend
+EnvironmentFile=/home/ubuntu/bondly_backend/.env
+ExecStart=/home/ubuntu/bondly_backend/venv/bin/gunicorn \
+          -c /home/ubuntu/bondly_backend/gunicorn.conf.py \
+          bondly_backend.wsgi:application
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=mixed
+TimeoutStopSec=5
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

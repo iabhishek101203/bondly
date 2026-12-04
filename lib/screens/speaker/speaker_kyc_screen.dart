@@ -278,8 +278,9 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
           textCapitalization: TextCapitalization.characters,
           validator: (v) {
             if (v == null || v.trim().isEmpty) return 'Required';
-            if (!RegExp(r'^[A-Z]{5}[0-9]{4}[A-Z]{1}$').hasMatch(v.toUpperCase()))
+            if (!RegExp(r'^[A-Z]{5}[0-9]{4}[A-Z]{1}$').hasMatch(v.toUpperCase())) {
               return 'Invalid PAN format';
+            }
             return null;
           },
         ),
@@ -342,8 +343,9 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
           textCapitalization: TextCapitalization.characters,
           validator: (v) {
             if (v == null || v.trim().isEmpty) return 'Required';
-            if (!RegExp(r'^[A-Z]{4}0[A-Z0-9]{6}$').hasMatch(v.toUpperCase()))
+            if (!RegExp(r'^[A-Z]{4}0[A-Z0-9]{6}$').hasMatch(v.toUpperCase())) {
               return 'Invalid IFSC code';
+            }
             return null;
           },
         ),

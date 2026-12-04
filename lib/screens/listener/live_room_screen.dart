@@ -5,7 +5,6 @@ import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
 import '../../models/room_model.dart';
-import '../../models/gift_model.dart';
 import '../../services/firestore_service.dart';
 import '../../services/chat_service.dart';
 import '../listener/gift_panel.dart';

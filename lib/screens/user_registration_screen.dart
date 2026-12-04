@@ -53,8 +53,9 @@ class _UserRegistrationScreenState extends State<UserRegistrationScreen> {
   String? _validate() {
     if (_nameController.text.trim().isEmpty) return 'Please enter your full name.';
     if (_emailController.text.trim().isEmpty) return 'Please enter your email.';
-    if (!RegExp(r'^[^@]+@[^@]+\.[^@]+').hasMatch(_emailController.text.trim()))
+    if (!RegExp(r'^[^@]+@[^@]+\.[^@]+').hasMatch(_emailController.text.trim())) {
       return 'Please enter a valid email address.';
+    }
     if (_passwordController.text.length < 6) return 'Password must be at least 6 characters.';
     if (_passwordController.text != _confirmController.text) return 'Passwords do not match.';
     return null;

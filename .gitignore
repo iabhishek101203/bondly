@@ -12,6 +12,43 @@
 .swiftpm/
 migrate_working_dir/
 
+# ── Secrets / Credentials (NEVER commit these) ──────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+firebase-credentials.json
+google-services.json
+GoogleService-Info.plist
+service-account*.json
+*secret*
+*credentials*.json
+
+# ── Python / Django ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.tox/
+.venv/
+venv/
+env/
+ENV/
+db.sqlite3
+*.sqlite3
+staticfiles/
+mediafiles/
+.pytest_cache/
+htmlcov/
+.coverage
+.coverage.*
+
 # IntelliJ related
 *.iml
 *.ipr

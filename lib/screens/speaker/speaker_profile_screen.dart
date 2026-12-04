@@ -1,7 +1,6 @@
 // lib/screens/speaker/speaker_profile_screen.dart
 
 import 'package:flutter/material.dart';
-import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
 import '../../services/firestore_service.dart';

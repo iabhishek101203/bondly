@@ -1,97 +1,51 @@
 // lib/services/verification_service.dart
+//
+// KYC / identity verification service.
+// Delegates to Django backend (Firebase-authenticated).
+// The old version pointed at a dead localhost:5000 — now uses ApiService.
 
-import 'dart:convert';
-import 'package:http/http.dart' as http;
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-
-import 'package:flutter/foundation.dart'; // Add this at the top with other imports
+import 'api_service.dart';
 
 class VerificationService {
-  // ⚠️ Automatically point to standard localhosts:
-  static const String _baseUrl = kIsWeb 
-      ? 'http://localhost:5000' 
-      : 'http://10.0.2.2:5000';
+  VerificationService._();
+  static final VerificationService instance = VerificationService._();
 
-  final _storage = const FlutterSecureStorage();
+  final ApiService _api = ApiService.instance;
 
-  // ── Save & retrieve JWT ──────────────────────────────────────────────────
-  Future<void> saveToken(String token) async {
-    await _storage.write(key: 'jwt_token', value: token);
+  // ── KYC Status ──────────────────────────────────────────────────────
+
+  /// Returns the current user's KYC status from Django.
+  /// Response shape: {status: 'none'|'pending'|'approved'|'rejected', ...}
+  Future<Map<String, dynamic>> getKycStatus() async {
+    final response = await _api.getKycStatus();
+    return response['data'] as Map<String, dynamic>;
   }
 
-  Future<String?> getToken() async {
-    return await _storage.read(key: 'jwt_token');
+  // ── Submit KYC ──────────────────────────────────────────────────────
+
+  /// Submits the KYC data to Django after Flutter writes to Firestore.
+  /// [kycData] should contain the masked fields already validated by
+  /// SpeakerKycScreen (aadhar_last4, pan_number, bank details, etc.)
+  Future<Map<String, dynamic>> submitKyc(Map<String, dynamic> kycData) async {
+    final response = await _api.submitKyc(kycData);
+    return response['data'] as Map<String, dynamic>;
   }
 
-  // ── Register Speaker & receive JWT ──────────────────────────────────────
-  // Calls your existing registration endpoint.
-  // Adjust the endpoint + request body to match YOUR backend exactly.
-  Future<String> registerSpeaker({
-    required String name,
-    required String email,
-    required String password,
+  // ── Agora Token (Calls) ──────────────────────────────────────────────
+
+  /// Request an Agora RTC token for a call session.
+  /// Django generates it server-side — the Agora certificate never
+  /// touches Flutter.
+  ///
+  /// Returns: {channel_name, token, agora_uid, session_id, expires_in}
+  Future<Map<String, dynamic>> getAgoraToken({
+    String? calleeUid,
+    String callType = 'audio',
   }) async {
-    final response = await http.post(
-      Uri.parse('$_baseUrl/api/auth/register'),  // ← your existing endpoint
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode({
-        'fullName': name,
-        'email': email,
-        'password': password,
-        'role': 'Speaker',
-      }),
+    final response = await _api.getAgoraToken(
+      calleeUid: calleeUid,
+      callType: callType,
     );
-
-    if (response.statusCode == 200 || response.statusCode == 201) {
-      final data = jsonDecode(response.body);
-      final token = data['token'] as String; // ← match your response field
-      await saveToken(token);
-      return token;
-    } else {
-      final data = jsonDecode(response.body);
-      throw Exception(data['message'] ?? 'Registration failed. Please retry.');
-    }
-  }
-
-  // ── Create Persona Inquiry ───────────────────────────────────────────────
-  // Calls POST /api/verification/create-inquiry with JWT
-  Future<String> createInquiry() async {
-    final token = await getToken();
-    if (token == null) throw Exception('Not authenticated.');
-
-    final response = await http.post(
-      Uri.parse('$_baseUrl/api/verification/create-inquiry'),
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $token',
-      },
-    );
-
-    if (response.statusCode == 201) {
-      final data = jsonDecode(response.body);
-      return data['inquiryId'] as String;
-    } else {
-      final data = jsonDecode(response.body);
-      throw Exception(data['message'] ?? 'Could not start liveness session.');
-    }
-  }
-
-  // ── Poll verification status ─────────────────────────────────────────────
-  // Calls GET /api/verification/status after SDK completes
-  Future<Map<String, dynamic>> getVerificationStatus() async {
-    final token = await getToken();
-    if (token == null) throw Exception('Not authenticated.');
-
-    final response = await http.get(
-      Uri.parse('$_baseUrl/api/verification/status'),
-      headers: {'Authorization': 'Bearer $token'},
-    );
-
-    if (response.statusCode == 200) {
-      return jsonDecode(response.body) as Map<String, dynamic>;
-    } else {
-      final data = jsonDecode(response.body);
-      throw Exception(data['message'] ?? 'Could not fetch verification status.');
-    }
+    return response['data'] as Map<String, dynamic>;
   }
 }

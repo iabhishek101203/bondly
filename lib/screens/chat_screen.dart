@@ -236,9 +236,13 @@ class _ChatScreenState extends State<ChatScreen> {
     if (date == null) return const SizedBox.shrink();
     final now = DateTime.now();
     String label;
-    if (date.year == now.year && date.month == now.month && date.day == now.day) label = 'Today';
-    else if (date.year == now.year && date.month == now.month && date.day == now.day - 1) label = 'Yesterday';
-    else label = '${date.day}/${date.month}/${date.year}';
+    if (date.year == now.year && date.month == now.month && date.day == now.day) {
+      label = 'Today';
+    } else if (date.year == now.year && date.month == now.month && date.day == now.day - 1) {
+      label = 'Yesterday';
+    } else {
+      label = '${date.day}/${date.month}/${date.year}';
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),
       child: Row(children: [

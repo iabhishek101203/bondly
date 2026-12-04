@@ -1,0 +1,10 @@
+from django.urls import path
+from . import views
+
+urlpatterns = [
+    # Profile
+    path('me/',                     views.me,                  name='user-me'),
+    path('<str:firebase_uid>/',     views.user_detail,         name='user-detail'),
+    # Daily Rewards
+    path('rewards/daily/claim/',    views.claim_daily_reward,  name='daily-reward-claim'),
+]
