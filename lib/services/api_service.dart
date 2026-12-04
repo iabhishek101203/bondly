@@ -1,0 +1,271 @@
+// lib/services/api_service.dart
+//
+// Single HTTP client for all Django backend calls.
+// Every request automatically attaches the Firebase ID token.
+// Never hardcodes secrets — base URL is configured via a constant.
+
+import 'dart:convert';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+
+// ── Base URL ─────────────────────────────────────────────────────────
+// Replace with your EC2 Elastic IP or domain.
+// For Flutter Web running locally, use http://localhost:8000
+// For Android emulator, use http://10.0.2.2:8000
+// For production, use https://YOUR_DOMAIN
+const String _kBaseUrl = String.fromEnvironment(
+  'BONDLY_API_URL',
+  defaultValue: 'http://YOUR_EC2_ELASTIC_IP:8000',
+);
+
+class ApiException implements Exception {
+  final int statusCode;
+  final String message;
+  final Map<String, dynamic> errors;
+
+  const ApiException({
+    required this.statusCode,
+    required this.message,
+    this.errors = const {},
+  });
+
+  @override
+  String toString() => 'ApiException($statusCode): $message';
+}
+
+class ApiService {
+  ApiService._();
+  static final ApiService instance = ApiService._();
+
+  final http.Client _http = http.Client();
+
+  // ── Firebase Token ──────────────────────────────────────────────────
+
+  /// Returns the current user's Firebase ID token.
+  /// Throws [ApiException] if no user is signed in.
+  Future<String> _getIdToken() async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) {
+      throw const ApiException(statusCode: 401, message: 'Not signed in.');
+    }
+    // forceRefresh: false — Firebase caches and refreshes automatically
+    final token = await user.getIdToken(false);
+    return token ?? (throw const ApiException(statusCode: 401, message: 'Could not get ID token.'));
+  }
+
+  // ── Core Request ────────────────────────────────────────────────────
+
+  Future<Map<String, dynamic>> _request(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    bool requiresAuth = true,
+  }) async {
+    final uri = Uri.parse('$_kBaseUrl$path');
+    final headers = <String, String>{
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+    };
+
+    if (requiresAuth) {
+      final token = await _getIdToken();
+      headers['Authorization'] = 'Bearer $token';
+    }
+
+    http.Response response;
+    try {
+      switch (method.toUpperCase()) {
+        case 'GET':
+          response = await _http.get(uri, headers: headers);
+        case 'POST':
+          response = await _http.post(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+        case 'PUT':
+          response = await _http.put(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+        case 'PATCH':
+          response = await _http.patch(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+        case 'DELETE':
+          response = await _http.delete(uri, headers: headers);
+        default:
+          throw ApiException(statusCode: 0, message: 'Unknown method: $method');
+      }
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      debugPrint('[ApiService] Network error: $e');
+      throw ApiException(statusCode: 0, message: 'Network error: $e');
+    }
+
+    return _handleResponse(response);
+  }
+
+  Map<String, dynamic> _handleResponse(http.Response response) {
+    Map<String, dynamic> json;
+    try {
+      json = jsonDecode(response.body) as Map<String, dynamic>;
+    } catch (_) {
+      json = {'success': false, 'message': response.body};
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      return json;
+    }
+
+    final message = json['message'] as String? ?? 'Request failed.';
+    final errors  = json['errors']  as Map<String, dynamic>? ?? {};
+
+    switch (response.statusCode) {
+      case 400: throw ApiException(statusCode: 400, message: message, errors: errors);
+      case 401: throw ApiException(statusCode: 401, message: 'Unauthorised. Please sign in again.');
+      case 403: throw ApiException(statusCode: 403, message: message.isNotEmpty ? message : 'Forbidden.');
+      case 404: throw ApiException(statusCode: 404, message: message.isNotEmpty ? message : 'Not found.');
+      case 409: throw ApiException(statusCode: 409, message: message);
+      case 500:
+      case 502:
+      case 503: throw ApiException(statusCode: response.statusCode, message: 'Server error. Please try again.');
+      default:  throw ApiException(statusCode: response.statusCode, message: message);
+    }
+  }
+
+  // ── Users ────────────────────────────────────────────────────────────
+
+  /// GET /api/users/me/
+  Future<Map<String, dynamic>> getMe() => _request('GET', '/api/users/me/');
+
+  /// PUT /api/users/me/
+  Future<Map<String, dynamic>> updateMe(Map<String, dynamic> data) =>
+      _request('PUT', '/api/users/me/', body: data);
+
+  /// GET /api/users/`<uid>`/
+  Future<Map<String, dynamic>> getUser(String firebaseUid) =>
+      _request('GET', '/api/users/$firebaseUid/');
+
+  // ── Daily Rewards ────────────────────────────────────────────────────
+
+  /// POST /api/users/rewards/daily/claim/
+  /// Returns: {already_claimed, tokens_awarded, streak, bonus_tokens}
+  Future<Map<String, dynamic>> claimDailyReward() =>
+      _request('POST', '/api/users/rewards/daily/claim/');
+
+  // ── Rooms ────────────────────────────────────────────────────────────
+
+  /// GET /api/rooms/
+  Future<Map<String, dynamic>> getLiveRooms() => _request('GET', '/api/rooms/');
+
+  /// POST /api/rooms/
+  Future<Map<String, dynamic>> createRoom({
+    required String title,
+    required String category,
+    String firestoreId = '',
+  }) =>
+      _request('POST', '/api/rooms/', body: {
+        'title': title,
+        'category': category,
+        'firestore_id': firestoreId,
+      });
+
+  /// POST /api/rooms/`<id>`/end/
+  Future<Map<String, dynamic>> endRoom(
+    int sessionId, {
+    int peakParticipants = 0,
+    int totalGiftsTokens = 0,
+    int speakerEarnedTokens = 0,
+  }) =>
+      _request('POST', '/api/rooms/$sessionId/end/', body: {
+        'peak_participants': peakParticipants,
+        'total_gifts_tokens': totalGiftsTokens,
+        'speaker_earned_tokens': speakerEarnedTokens,
+      });
+
+  // ── Calls / Agora ────────────────────────────────────────────────────
+
+  /// POST /api/calls/agora-token/
+  /// Returns: {channel_name, token, agora_uid, session_id, expires_in}
+  Future<Map<String, dynamic>> getAgoraToken({
+    String? calleeUid,
+    String callType = 'audio',
+    String? channelName,
+  }) =>
+      _request('POST', '/api/calls/agora-token/', body: {
+        if (calleeUid != null) 'callee_uid': calleeUid,
+        'call_type': callType,
+        if (channelName != null) 'channel_name': channelName,
+      });
+
+  /// POST /api/calls/`<id>`/end/
+  Future<Map<String, dynamic>> endCall(
+    int sessionId, {
+    int durationSeconds = 0,
+    int tokensDeducted = 0,
+    int tokensEarned = 0,
+    String firestoreCallId = '',
+  }) =>
+      _request('POST', '/api/calls/$sessionId/end/', body: {
+        'duration_seconds': durationSeconds,
+        'tokens_deducted': tokensDeducted,
+        'tokens_earned': tokensEarned,
+        'firestore_call_id': firestoreCallId,
+      });
+
+  /// GET /api/calls/recent/
+  Future<Map<String, dynamic>> getRecentCalls() =>
+      _request('GET', '/api/calls/recent/');
+
+  // ── KYC ──────────────────────────────────────────────────────────────
+
+  /// POST /api/kyc/submit/
+  Future<Map<String, dynamic>> submitKyc(Map<String, dynamic> kycData) =>
+      _request('POST', '/api/kyc/submit/', body: kycData);
+
+  /// GET /api/kyc/status/
+  Future<Map<String, dynamic>> getKycStatus() =>
+      _request('GET', '/api/kyc/status/');
+
+  // ── Payments ─────────────────────────────────────────────────────────
+
+  /// POST /api/payments/create-order/
+  /// Returns: {order_id, amount, currency, key_id, payment_id}
+  Future<Map<String, dynamic>> createPaymentOrder({
+    required String packageId,
+    required int tokens,
+    required int bonusTokens,
+    required int amountPaise,
+  }) =>
+      _request('POST', '/api/payments/create-order/', body: {
+        'package_id': packageId,
+        'tokens': tokens,
+        'bonus_tokens': bonusTokens,
+        'amount_paise': amountPaise,
+      });
+
+  /// POST /api/payments/verify/
+  Future<Map<String, dynamic>> verifyPayment({
+    required String razorpayOrderId,
+    required String razorpayPaymentId,
+    required String razorpaySignature,
+  }) =>
+      _request('POST', '/api/payments/verify/', body: {
+        'razorpay_order_id': razorpayOrderId,
+        'razorpay_payment_id': razorpayPaymentId,
+        'razorpay_signature': razorpaySignature,
+      });
+
+  /// GET /api/payments/history/
+  Future<Map<String, dynamic>> getPaymentHistory() =>
+      _request('GET', '/api/payments/history/');
+
+  // ── Withdrawals ──────────────────────────────────────────────────────
+
+  /// POST /api/withdrawals/request/
+  Future<Map<String, dynamic>> requestWithdrawal({
+    required int tokenAmount,
+    String firestoreWithdrawalId = '',
+  }) =>
+      _request('POST', '/api/withdrawals/request/', body: {
+        'token_amount': tokenAmount,
+        'firestore_withdrawal_id': firestoreWithdrawalId,
+      });
+
+  /// GET /api/withdrawals/history/
+  Future<Map<String, dynamic>> getWithdrawalHistory() =>
+      _request('GET', '/api/withdrawals/history/');
+}

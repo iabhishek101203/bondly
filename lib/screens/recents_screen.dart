@@ -183,7 +183,7 @@ class _RecentsScreenState extends State<RecentsScreen> {
         borderRadius: BorderRadius.circular(20),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.05),
+            color: Colors.black.withValues(alpha: 0.05),
             blurRadius: 10,
             offset: const Offset(0, 4),
           ),
@@ -278,7 +278,7 @@ class _RecentsScreenState extends State<RecentsScreen> {
               decoration: BoxDecoration(
                 color: call.isVideo
                     ? AppColors.primaryPink
-                    : AppColors.primaryPink.withOpacity(0.1),
+                    : AppColors.primaryPink.withValues(alpha: 0.1),
                 shape: BoxShape.circle,
               ),
               child: Icon(
@@ -307,7 +307,7 @@ class _StatCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 18),
       decoration: BoxDecoration(
-        color: Colors.pink.shade50.withOpacity(0.5),
+        color: Colors.pink.shade50.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(20),
       ),
       child: Column(

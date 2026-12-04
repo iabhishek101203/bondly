@@ -451,19 +451,17 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
                   Navigator.pop(context);
                   try {
                     await _fs.requestWithdrawal(tokens);
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                        content: Text('Withdrawal request submitted! We\'ll process within 24 hours.'),
-                        backgroundColor: Colors.green,
-                      ));
-                    }
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                      content: Text('Withdrawal request submitted! We\'ll process within 24 hours.'),
+                      backgroundColor: Colors.green,
+                    ));
                   } catch (e) {
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text(e.toString().replaceAll('Exception: ', '')),
-                        backgroundColor: Colors.redAccent,
-                      ));
-                    }
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(e.toString().replaceAll('Exception: ', '')),
+                      backgroundColor: Colors.redAccent,
+                    ));
                   }
                 },
                 style: ElevatedButton.styleFrom(
