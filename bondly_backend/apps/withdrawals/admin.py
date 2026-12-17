@@ -6,6 +6,7 @@ import logging
 from django.contrib import admin
 from django.utils import timezone
 from .models import Withdrawal
+from apps.wallet.services import WalletService
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ class WithdrawalAdmin(admin.ModelAdmin):
     search_fields = ['user__name', 'user__firebase_uid', 'user__email',
                      'transaction_ref', 'upi_id']
     readonly_fields = ['requested_at', 'user', 'token_amount', 'inr_amount',
+                       'status', 'wallet_operation', 'idempotency_key',
                        'bank_name', 'bank_account_last4', 'ifsc_code', 'upi_id']
     ordering = ['-requested_at']
 
@@ -53,18 +55,34 @@ class WithdrawalAdmin(admin.ModelAdmin):
 
     @admin.action(description='✅ Mark as Completed')
     def mark_completed(self, request, queryset):
-        for w in queryset:
-            w.status = Withdrawal.Status.COMPLETED
-            w.processed_at = timezone.now()
-            w.processed_by = request.user.username
-            w.save()
-        self.message_user(request, f'{queryset.count()} withdrawal(s) marked as Completed.')
+        eligible = queryset.exclude(status__in=[
+            Withdrawal.Status.COMPLETED,
+            Withdrawal.Status.FAILED,
+            Withdrawal.Status.CANCELLED,
+        ])
+        for w in eligible:
+            WalletService.complete_withdrawal(
+                withdrawal=w, processed_by=request.user.username
+            )
+        self.message_user(request, f'{eligible.count()} withdrawal(s) marked as Completed.')
 
     @admin.action(description='❌ Mark as Failed')
     def mark_failed(self, request, queryset):
-        for w in queryset:
-            w.status = Withdrawal.Status.FAILED
-            w.processed_at = timezone.now()
-            w.processed_by = request.user.username
-            w.save()
-        self.message_user(request, f'{queryset.count()} withdrawal(s) marked as Failed.')
+        eligible = queryset.exclude(status__in=[
+            Withdrawal.Status.COMPLETED,
+            Withdrawal.Status.FAILED,
+            Withdrawal.Status.CANCELLED,
+        ])
+        for w in eligible:
+            WalletService.fail_withdrawal(
+                withdrawal=w,
+                processed_by=request.user.username,
+                reason='Marked failed by admin.',
+            )
+        self.message_user(request, f'{eligible.count()} withdrawal(s) marked as Failed.')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

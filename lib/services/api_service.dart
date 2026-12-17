@@ -5,9 +5,11 @@
 // Never hardcodes secrets — base URL is configured via a constant.
 
 import 'dart:convert';
+import 'dart:math';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import '../models/wallet_model.dart';
 
 // ── Base URL ─────────────────────────────────────────────────────────
 // Replace with your EC2 Elastic IP or domain.
@@ -18,6 +20,23 @@ const String _kBaseUrl = String.fromEnvironment(
   'BONDLY_API_URL',
   defaultValue: 'http://YOUR_EC2_ELASTIC_IP:8000',
 );
+
+/// Builds the JSON body for POST /api/payments/create-order/.
+///
+/// Contract (matches apps/payments/serializers.py::CreateOrderSerializer):
+/// only `package_id` and `idempotency_key` are sent. The server prices the
+/// order and token credit exclusively from its own catalog
+/// (apps/payments/catalog.py) — Flutter must never send amounts or token
+/// counts for a purchase.
+Map<String, dynamic> buildCreateOrderRequestBody({
+  required String packageId,
+  required String idempotencyKey,
+}) {
+  return {
+    'package_id': packageId,
+    'idempotency_key': idempotencyKey,
+  };
+}
 
 class ApiException implements Exception {
   final int statusCode;
@@ -39,6 +58,13 @@ class ApiService {
   static final ApiService instance = ApiService._();
 
   final http.Client _http = http.Client();
+
+  static String newIdempotencyKey() {
+    final random = Random.secure();
+    return List.generate(16, (_) => random.nextInt(256))
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+  }
 
   // ── Firebase Token ──────────────────────────────────────────────────
 
@@ -146,6 +172,46 @@ class ApiService {
   Future<Map<String, dynamic>> claimDailyReward() =>
       _request('POST', '/api/users/rewards/daily/claim/');
 
+  /// GET /api/users/rewards/daily/status/
+  /// Read-only: availability, streak, today's reward and wallet snapshot.
+  Future<Map<String, dynamic>> getDailyRewardStatus() =>
+      _request('GET', '/api/users/rewards/daily/status/');
+
+  // ── Wallet ──────────────────────────────────────────────────────────
+
+  Future<WalletSnapshot> getWallet() async {
+    final response = await _request('GET', '/api/wallet/');
+    return WalletSnapshot.fromJson(
+      Map<String, dynamic>.from(response['data'] as Map),
+    );
+  }
+
+  Future<Map<String, dynamic>> initializeWallet() =>
+      _request('POST', '/api/wallet/initialize/');
+
+  Future<List<WalletTransaction>> getWalletTransactions() async {
+    final response = await _request('GET', '/api/wallet/transactions/');
+    final items = response['data'] as List<dynamic>? ?? const [];
+    return items
+        .map((item) => WalletTransaction.fromJson(
+              Map<String, dynamic>.from(item as Map),
+            ))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> sendGift({
+    required String speakerUid,
+    required String roomId,
+    required String giftId,
+    required String idempotencyKey,
+  }) =>
+      _request('POST', '/api/wallet/gifts/', body: {
+        'speaker_uid': speakerUid,
+        'room_id': roomId,
+        'gift_id': giftId,
+        'idempotency_key': idempotencyKey,
+      });
+
   // ── Rooms ────────────────────────────────────────────────────────────
 
   /// GET /api/rooms/
@@ -223,19 +289,18 @@ class ApiService {
   // ── Payments ─────────────────────────────────────────────────────────
 
   /// POST /api/payments/create-order/
+  /// Body: {package_id, idempotency_key} — server prices the order and the
+  /// token credit from apps/payments/catalog.py; no amounts are sent.
   /// Returns: {order_id, amount, currency, key_id, payment_id}
   Future<Map<String, dynamic>> createPaymentOrder({
     required String packageId,
-    required int tokens,
-    required int bonusTokens,
-    required int amountPaise,
+    required String idempotencyKey,
   }) =>
-      _request('POST', '/api/payments/create-order/', body: {
-        'package_id': packageId,
-        'tokens': tokens,
-        'bonus_tokens': bonusTokens,
-        'amount_paise': amountPaise,
-      });
+      _request('POST', '/api/payments/create-order/', body:
+          buildCreateOrderRequestBody(
+        packageId: packageId,
+        idempotencyKey: idempotencyKey,
+      ));
 
   /// POST /api/payments/verify/
   Future<Map<String, dynamic>> verifyPayment({
@@ -258,11 +323,11 @@ class ApiService {
   /// POST /api/withdrawals/request/
   Future<Map<String, dynamic>> requestWithdrawal({
     required int tokenAmount,
-    String firestoreWithdrawalId = '',
+    required String idempotencyKey,
   }) =>
       _request('POST', '/api/withdrawals/request/', body: {
         'token_amount': tokenAmount,
-        'firestore_withdrawal_id': firestoreWithdrawalId,
+        'idempotency_key': idempotencyKey,
       });
 
   /// GET /api/withdrawals/history/

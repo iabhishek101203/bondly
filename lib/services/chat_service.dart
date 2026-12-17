@@ -18,18 +18,19 @@ class ChatService {
   Future<void> sendMessage(String otherUid, String text) async {
     if (text.trim().isEmpty) return;
     final chatId = getChatId(otherUid);
-    await _db.collection('chats').doc(chatId).collection('messages').add({
-      'text': text.trim(),
-      'senderId': _uid,
-      'timestamp': FieldValue.serverTimestamp(),
-      'seen': false,
-    });
-    await _db.collection('chats').doc(chatId).set({
+    final chatRef = _db.collection('chats').doc(chatId);
+    await chatRef.set({
       'participants': [_uid, otherUid],
       'lastMessage': text.trim(),
       'lastMessageTime': FieldValue.serverTimestamp(),
       'lastSenderId': _uid,
     }, SetOptions(merge: true));
+    await chatRef.collection('messages').add({
+      'text': text.trim(),
+      'senderId': _uid,
+      'timestamp': FieldValue.serverTimestamp(),
+      'seen': false,
+    });
   }
 
   Stream<List<MessageModel>> getMessages(String otherUid) {

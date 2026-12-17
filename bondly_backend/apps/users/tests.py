@@ -13,6 +13,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from apps.users.models import BondlyUser, DailyRewardLog
+from apps.wallet.models import Wallet, WalletOperation
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -100,15 +101,88 @@ class UserProfileTest(TestCase):
         self.user.refresh_from_db()
         self.assertEqual(self.user.name, 'Updated Name')
 
-    def test_put_me_updates_role(self):
+    def test_put_me_initializes_listener_role_once(self):
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'role': 'listener'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'listener')
+        self.assertTrue(self.user.role_initialized)
+
+    def test_put_me_cannot_self_assign_speaker_role(self):
         response = self.client.put(
             '/api/users/me/',
             data=json.dumps({'role': 'speaker'}),
             content_type='application/json',
         )
+        self.assertEqual(response.status_code, 403)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'listener')
+        self.assertFalse(self.user.role_initialized)
+
+    def test_put_me_rejects_unknown_role_value(self):
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'role': 'administrator'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.role_initialized)
+
+    def test_initialized_role_resend_is_idempotent(self):
+        self.user.role_initialized = True
+        self.user.save(update_fields=['role_initialized'])
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'role': 'listener'}),
+            content_type='application/json',
+        )
         self.assertEqual(response.status_code, 200)
         self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'listener')
+
+    def test_admin_action_grants_speaker_access(self):
+        from django.contrib.admin.sites import AdminSite
+        from apps.users.admin import BondlyUserAdmin
+
+        model_admin = BondlyUserAdmin(BondlyUser, AdminSite())
+        model_admin.grant_speaker_access(
+            MagicMock(), BondlyUser.objects.filter(pk=self.user.pk)
+        )
+        self.user.refresh_from_db()
         self.assertEqual(self.user.role, 'speaker')
+        self.assertTrue(self.user.role_initialized)
+
+    def test_admin_granted_speaker_cannot_be_changed_by_client(self):
+        from django.contrib.admin.sites import AdminSite
+        from apps.users.admin import BondlyUserAdmin
+
+        model_admin = BondlyUserAdmin(BondlyUser, AdminSite())
+        model_admin.grant_speaker_access(
+            MagicMock(), BondlyUser.objects.filter(pk=self.user.pk)
+        )
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'role': 'listener'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 403)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'speaker')
+
+    def test_initialized_role_cannot_be_changed(self):
+        self.user.role_initialized = True
+        self.user.save(update_fields=['role_initialized'])
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'role': 'speaker'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 403)
 
     def test_get_user_by_uid(self):
         other = make_user(firebase_uid='uid_other_002', name='Other User')
@@ -127,6 +201,7 @@ class DailyRewardTest(TestCase):
 
     def setUp(self):
         self.user = make_user()
+        Wallet.objects.create(user=self.user, status=Wallet.Status.ACTIVE)
         self.client = auth_client(self.user)
 
     def _claim(self):
@@ -139,6 +214,10 @@ class DailyRewardTest(TestCase):
         self.assertFalse(data['already_claimed'])
         self.assertEqual(data['tokens_awarded'], 10)   # base only on day 1
         self.assertEqual(data['streak'], 1)
+        self.assertEqual(
+            Wallet.objects.get(user=self.user).token_balance,
+            10,
+        )
 
     def test_duplicate_claim_same_day_rejected(self):
         self._claim()  # first claim
@@ -191,3 +270,135 @@ class DailyRewardTest(TestCase):
         self.assertEqual(data['streak'], 3)
         self.assertEqual(data['tokens_awarded'], 35)   # 10 base + 25 bonus
         self.assertEqual(data['bonus_tokens'], 25)
+
+    def test_claim_response_shape_matches_flutter_contract(self):
+        response = self._claim()
+        data = response.json()['data']
+        self.assertEqual(
+            set(data.keys()),
+            {'already_claimed', 'tokens_awarded', 'streak',
+             'base_tokens', 'bonus_tokens', 'wallet'},
+        )
+        wallet = data['wallet']
+        self.assertEqual(wallet['status'], 'active')
+        self.assertEqual(wallet['token_balance'], 10)
+
+    def test_duplicate_claim_does_not_double_credit(self):
+        self._claim()
+        self._claim()
+
+        wallet = Wallet.objects.get(user=self.user)
+        self.assertEqual(wallet.token_balance, 10)
+        self.assertEqual(
+            DailyRewardLog.objects.filter(user=self.user).count(), 1,
+        )
+        self.assertEqual(
+            WalletOperation.objects.filter(
+                kind=WalletOperation.Kind.DAILY_REWARD
+            ).count(), 1,
+        )
+
+    def test_claim_with_inactive_wallet_returns_409(self):
+        wallet = Wallet.objects.get(user=self.user)
+        wallet.status = Wallet.Status.PENDING_REVIEW
+        wallet.save(update_fields=['status'])
+
+        response = self._claim()
+
+        self.assertEqual(response.status_code, 409)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.token_balance, 0)
+        self.assertFalse(DailyRewardLog.objects.filter(user=self.user).exists())
+
+
+class DailyRewardStatusTest(TestCase):
+    """GET /api/users/rewards/daily/status/ — read-only reward summary."""
+
+    def setUp(self):
+        self.user = make_user()
+        Wallet.objects.create(user=self.user, status=Wallet.Status.ACTIVE)
+        self.client = auth_client(self.user)
+
+    def _status(self):
+        response = self.client.get('/api/users/rewards/daily/status/')
+        self.assertEqual(response.status_code, 200)
+        return response.json()['data']
+
+    def test_status_before_any_claim(self):
+        data = self._status()
+        self.assertTrue(data['available'])
+        self.assertFalse(data['already_claimed_today'])
+        self.assertEqual(data['streak'], 1)
+        self.assertEqual(data['today_reward_tokens'], 10)
+        self.assertEqual(data['base_tokens'], 10)
+        self.assertEqual(data['bonus_tokens'], 0)
+        self.assertIsNone(data['last_claim_date'])
+        self.assertEqual(data['wallet']['status'], 'active')
+        self.assertEqual(data['wallet']['token_balance'], 0)
+
+    def test_status_after_claim_marks_claimed(self):
+        self.client.post('/api/users/rewards/daily/claim/')
+        data = self._status()
+        self.assertFalse(data['available'])
+        self.assertTrue(data['already_claimed_today'])
+        self.assertEqual(data['streak'], 1)
+        self.assertEqual(data['last_claim_date'], date.today().isoformat())
+
+    def test_status_is_stable_across_repeated_reads(self):
+        # Simulates an app restart / screen reopen: fresh GET returns the
+        # same claim availability without side effects.
+        first = self._status()
+        second = self._status()
+        self.assertEqual(first, second)
+        self.assertFalse(
+            DailyRewardLog.objects.filter(user=self.user).exists(),
+            msg='status must never create reward logs',
+        )
+
+    def test_status_projects_next_day_streak_and_reward(self):
+        DailyRewardLog.objects.create(
+            user=self.user,
+            reward_date=date.today() - timedelta(days=1),
+            tokens_awarded=10,
+            streak_day=1,
+        )
+        data = self._status()
+        self.assertTrue(data['available'])
+        self.assertEqual(data['streak'], 2)
+        self.assertEqual(data['today_reward_tokens'], 10)
+        self.assertEqual(data['next_bonus_streak_day'], 3)
+
+    def test_status_projects_third_day_bonus(self):
+        DailyRewardLog.objects.create(
+            user=self.user,
+            reward_date=date.today() - timedelta(days=2),
+            tokens_awarded=10, streak_day=1,
+        )
+        DailyRewardLog.objects.create(
+            user=self.user,
+            reward_date=date.today() - timedelta(days=1),
+            tokens_awarded=10, streak_day=2,
+        )
+        data = self._status()
+        self.assertEqual(data['streak'], 3)
+        self.assertEqual(data['today_reward_tokens'], 35)
+        self.assertEqual(data['bonus_tokens'], 25)
+
+    def test_status_resets_streak_after_missed_day(self):
+        DailyRewardLog.objects.create(
+            user=self.user,
+            reward_date=date.today() - timedelta(days=2),
+            tokens_awarded=10, streak_day=5,
+        )
+        data = self._status()
+        self.assertEqual(data['streak'], 1)
+        self.assertEqual(data['today_reward_tokens'], 10)
+
+    def test_status_with_inactive_wallet_reports_locked_balance(self):
+        wallet = Wallet.objects.get(user=self.user)
+        wallet.status = Wallet.Status.PENDING_REVIEW
+        wallet.save(update_fields=['status'])
+
+        data = self._status()
+        self.assertEqual(data['wallet']['status'], 'pending_review')
+        self.assertIsNone(data['wallet']['token_balance'])

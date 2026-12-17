@@ -64,6 +64,31 @@ class RoomCreateTest(TestCase):
         self.assertEqual(response.status_code, 403)
 
 
+class RoomFirestoreIdUniquenessTest(TestCase):
+    """Schema contract: blank firestore_id values may repeat; real IDs may not."""
+
+    def setUp(self):
+        self.speaker = make_user()
+        self.client = auth_client(self.speaker)
+
+    def test_multiple_rooms_without_firestore_id_are_allowed(self):
+        Room.objects.create(host=self.speaker, title='Room A', category='chat')
+        Room.objects.create(host=self.speaker, title='Room B', category='chat')
+        self.assertEqual(Room.objects.count(), 2)
+
+    def test_duplicate_nonempty_firestore_id_is_rejected(self):
+        from django.db import IntegrityError
+        Room.objects.create(
+            host=self.speaker, title='Room A', category='chat',
+            firestore_id='room-fs-1',
+        )
+        with self.assertRaises(IntegrityError):
+            Room.objects.create(
+                host=self.speaker, title='Room B', category='chat',
+                firestore_id='room-fs-1',
+            )
+
+
 class RoomEndTest(TestCase):
 
     def setUp(self):

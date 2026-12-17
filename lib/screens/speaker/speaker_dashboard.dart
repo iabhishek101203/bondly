@@ -4,7 +4,11 @@ import 'package:flutter/material.dart';
 import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
+import '../../models/wallet_model.dart';
+import '../../models/kyc_status.dart';
 import '../../services/firestore_service.dart';
+import '../../services/api_service.dart';
+import '../../services/verification_service.dart';
 import '../speaker/go_live_screen.dart';
 import '../speaker/speaker_earnings_screen.dart';
 import '../speaker/speaker_kyc_screen.dart';
@@ -22,6 +26,70 @@ class SpeakerDashboard extends StatefulWidget {
 class _SpeakerDashboardState extends State<SpeakerDashboard> {
   int _selectedIndex = 0;
   final FirestoreService _fs = FirestoreService();
+  WalletSnapshot? _wallet;
+  String? _walletError;
+  bool _walletLoading = true;
+  bool _isWithdrawalSubmitting = false;
+  String? _withdrawalIdempotencyKey;
+  int? _withdrawalIdempotencyAmount;
+
+  // Authoritative KYC status from Django (GET /api/kyc/status/).
+  KycStatusSnapshot? _kyc;
+  String? _kycError;
+  bool _kycLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadWallet();
+    _loadKycStatus();
+  }
+
+  Future<void> _loadKycStatus() async {
+    if (mounted) {
+      setState(() {
+        _kycLoading = true;
+        _kycError = null;
+      });
+    }
+    try {
+      final kyc = await VerificationService.instance.fetchKycStatus();
+      if (mounted) setState(() => _kyc = kyc);
+    } on ApiException catch (e) {
+      // Fail-closed: leave any previous snapshot but record the error so the
+      // withdrawal gate never treats an unknown status as approved.
+      if (mounted) setState(() => _kycError = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _kycError = 'Could not load verification status.');
+    } finally {
+      if (mounted) setState(() => _kycLoading = false);
+    }
+  }
+
+  /// Returns to the KYC screen and refreshes the backend status afterwards.
+  Future<void> _openKycScreen(UserModel user) async {
+    await Navigator.push(context, MaterialPageRoute(
+      builder: (_) => SpeakerKycScreen(currentUser: user),
+    ));
+    await _loadKycStatus();
+  }
+
+  Future<void> _loadWallet() async {
+    if (mounted) {
+      setState(() {
+        _walletLoading = true;
+        _walletError = null;
+      });
+    }
+    try {
+      final wallet = await ApiService.instance.getWallet();
+      if (mounted) setState(() => _wallet = wallet);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _walletError = e.message);
+    } finally {
+      if (mounted) setState(() => _walletLoading = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -36,8 +104,17 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
             children: [
               _buildHomeTab(user),
               ListenerConnectScreen(currentUser: user),
-              SpeakerEarningsScreen(currentUser: user),
-              SpeakerProfileScreen(currentUser: user),
+              SpeakerEarningsScreen(
+                currentUser: user,
+                wallet: _wallet,
+                isLoading: _walletLoading,
+                errorMessage: _walletError,
+                onRefresh: _loadWallet,
+              ),
+              SpeakerProfileScreen(
+                currentUser: user,
+                kycStatus: _kycLoading ? null : _kyc?.status,
+              ),
             ],
           ),
           bottomNavigationBar: _buildBottomNav(),
@@ -57,7 +134,7 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
           children: [
             _buildTopBar(user),
             const SizedBox(height: 20),
-            if (user.kycStatus != 'approved') _buildKycBanner(user),
+            if (!(_kyc?.isApproved == true)) _buildKycBanner(user),
             const SizedBox(height: 16),
             _buildEarningsCard(user),
             const SizedBox(height: 16),
@@ -107,11 +184,12 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
   }
 
   Widget _buildKycBanner(UserModel user) {
+    final kycStatus = _kycLoading ? null : _kyc?.status;
     Color bannerColor;
     String title, subtitle, btnText;
     IconData icon;
 
-    switch (user.kycStatus) {
+    switch (kycStatus) {
       case 'pending':
         bannerColor = Colors.orange;
         title = 'KYC Under Review';
@@ -135,9 +213,7 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
     }
 
     return GestureDetector(
-      onTap: () => Navigator.push(context, MaterialPageRoute(
-        builder: (_) => SpeakerKycScreen(currentUser: user),
-      )),
+      onTap: () => _openKycScreen(user),
       child: Container(
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
@@ -180,6 +256,16 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
   }
 
   Widget _buildEarningsCard(UserModel user) {
+    final earnings = _wallet?.earningBalance;
+    final walletActive = _wallet?.isActive == true;
+    final kycApproved = _kyc?.isApproved == true;
+    final balanceText = _walletLoading
+        ? 'Loading wallet...'
+        : _walletError != null
+            ? 'Wallet unavailable'
+            : walletActive
+                ? '₹${((earnings ?? 0) * (_wallet?.currencyPerToken ?? 0.5)).toStringAsFixed(0)}'
+                : 'Pending review';
     return Container(
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -204,23 +290,37 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
           Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Text('₹${user.earningsInr.toStringAsFixed(0)}',
+              Text(balanceText,
                   style: const TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.bold)),
               const SizedBox(width: 8),
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
-                child: Text('(${user.earningTokens} tokens)',
+                child: Text(walletActive ? '(${earnings ?? 0} tokens)' : '',
                     style: const TextStyle(color: Colors.white60, fontSize: 13)),
               ),
             ],
           ),
+          if (walletActive)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'Total withdrawn: ${_wallet?.totalWithdrawnTokens ?? 0} tokens',
+                style: const TextStyle(color: Colors.white60, fontSize: 11),
+              ),
+            ),
           const SizedBox(height: 16),
           Row(
             children: [
               Expanded(
                 child: GestureDetector(
                   onTap: () => Navigator.push(context, MaterialPageRoute(
-                    builder: (_) => SpeakerEarningsScreen(currentUser: user),
+                    builder: (_) => SpeakerEarningsScreen(
+                      currentUser: user,
+                      wallet: _wallet,
+                      isLoading: _walletLoading,
+                      errorMessage: _walletError,
+                      onRefresh: _loadWallet,
+                    ),
                   )),
                   child: Container(
                     padding: const EdgeInsets.symmetric(vertical: 10),
@@ -237,21 +337,26 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
               const SizedBox(width: 12),
               Expanded(
                 child: GestureDetector(
-                  onTap: user.kycStatus == 'approved'
-                      ? () => _showWithdrawDialog(user)
-                      : () => Navigator.push(context, MaterialPageRoute(
-                          builder: (_) => SpeakerKycScreen(currentUser: user))),
+                  onTap: () => _onWithdrawTap(user),
                   child: Container(
                     padding: const EdgeInsets.symmetric(vertical: 10),
                     decoration: BoxDecoration(
-                      color: user.kycStatus == 'approved' ? Colors.white : Colors.white.withValues(alpha: 0.1),
+                      color: kycApproved && walletActive
+                          ? Colors.white
+                          : Colors.white.withValues(alpha: 0.1),
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Center(
                       child: Text(
-                        user.kycStatus == 'approved' ? 'Withdraw' : '🔒 Withdraw',
+                        !kycApproved
+                            ? '🔒 Withdraw'
+                            : walletActive
+                                ? 'Withdraw'
+                                : 'Review pending',
                         style: TextStyle(
-                          color: user.kycStatus == 'approved' ? Colors.purple : Colors.white54,
+                          color: kycApproved && walletActive
+                              ? Colors.purple
+                              : Colors.white54,
                           fontWeight: FontWeight.bold, fontSize: 13,
                         ),
                       ),
@@ -409,71 +514,164 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
     );
   }
 
-  void _showWithdrawDialog(UserModel user) {
+  void _onWithdrawTap(UserModel user) {
+    // Authoritative gate: Django KYC status + active wallet ledger.
+    // Unknown status (still loading or API failure) never unlocks.
+    if (_kycLoading || _kycError != null || _kyc == null) {
+      _loadKycStatus();
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Verification status is unavailable. Please retry.'),
+        backgroundColor: Colors.orange,
+      ));
+      return;
+    }
+    if (_kyc?.isApproved != true) {
+      _openKycScreen(user);
+      return;
+    }
+    if (_walletError != null) {
+      _loadWallet();
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Wallet could not be loaded. Please retry.'),
+        backgroundColor: Colors.orange,
+      ));
+      return;
+    }
+    if (_walletLoading || _wallet?.isActive != true) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Wallet is locked pending opening-balance review.'),
+        backgroundColor: Colors.orange,
+      ));
+      return;
+    }
+    if (!canRequestWithdrawal(
+      kycStatus: _kyc,
+      walletActive: _wallet?.isActive == true,
+    )) {
+      return;
+    }
+    _showWithdrawDialog();
+  }
+
+  void _showWithdrawDialog() {
     final controller = TextEditingController();
+    String? errorMessage;
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF1A1A2E),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       isScrollControlled: true,
-      builder: (_) => Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom + 20, left: 24, right: 24, top: 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('Withdraw Earnings', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
-            Text('Available: ${user.earningTokens} tokens = ₹${user.earningsInr.toStringAsFixed(0)}',
-                style: const TextStyle(color: Colors.white54, fontSize: 13)),
-            const SizedBox(height: 20),
-            TextField(
-              controller: controller,
-              keyboardType: TextInputType.number,
-              style: const TextStyle(color: Colors.white),
-              decoration: InputDecoration(
-                labelText: 'Enter token amount',
-                labelStyle: const TextStyle(color: Colors.white54),
-                prefixText: '🪙 ',
-                enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Colors.white24)),
-                focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: AppColors.primaryPink)),
-              ),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, setSheetState) {
+          return Padding(
+            padding: EdgeInsets.only(
+              bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+              left: 24,
+              right: 24,
+              top: 24,
             ),
-            const SizedBox(height: 8),
-            const Text('Minimum withdrawal: 1000 tokens (₹500)', style: TextStyle(color: Colors.white38, fontSize: 11)),
-            const SizedBox(height: 20),
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton(
-                onPressed: () async {
-                  final tokens = int.tryParse(controller.text) ?? 0;
-                  Navigator.pop(context);
-                  try {
-                    await _fs.requestWithdrawal(tokens);
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-                      content: Text('Withdrawal request submitted! We\'ll process within 24 hours.'),
-                      backgroundColor: Colors.green,
-                    ));
-                  } catch (e) {
-                    if (!mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                      content: Text(e.toString().replaceAll('Exception: ', '')),
-                      backgroundColor: Colors.redAccent,
-                    ));
-                  }
-                },
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.primaryPink,
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(25)),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Withdraw Earnings',
+                    style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                Text(
+                  'Available: ${_wallet?.earningBalance ?? 0} tokens = ₹${((_wallet?.earningBalance ?? 0) * (_wallet?.currencyPerToken ?? 0.5)).toStringAsFixed(0)}',
+                  style: const TextStyle(color: Colors.white54, fontSize: 13),
                 ),
-                child: const Text('Request Withdrawal', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
-              ),
+                const SizedBox(height: 20),
+                TextField(
+                  controller: controller,
+                  keyboardType: TextInputType.number,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    labelText: 'Enter token amount',
+                    labelStyle: const TextStyle(color: Colors.white54),
+                    prefixText: '🪙 ',
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: const BorderSide(color: Colors.white24),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: const BorderSide(color: AppColors.primaryPink),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text('Minimum withdrawal: 1000 tokens (₹500)',
+                    style: TextStyle(color: Colors.white38, fontSize: 11)),
+                if (errorMessage != null) ...[
+                  const SizedBox(height: 8),
+                  Text(errorMessage!, style: const TextStyle(color: Colors.redAccent)),
+                ],
+                const SizedBox(height: 20),
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: ElevatedButton(
+                    onPressed: _isWithdrawalSubmitting
+                        ? null
+                        : () async {
+                            final tokens = int.tryParse(controller.text) ?? 0;
+                            if (tokens < 1000) {
+                              setSheetState(() => errorMessage =
+                                  'Minimum withdrawal is 1000 tokens.');
+                              return;
+                            }
+                            if (_withdrawalIdempotencyAmount != tokens) {
+                              _withdrawalIdempotencyAmount = tokens;
+                              _withdrawalIdempotencyKey =
+                                  ApiService.newIdempotencyKey();
+                            }
+                            setState(() => _isWithdrawalSubmitting = true);
+                            setSheetState(() => errorMessage = null);
+                            try {
+                              await ApiService.instance.requestWithdrawal(
+                                tokenAmount: tokens,
+                                idempotencyKey: _withdrawalIdempotencyKey!,
+                              );
+                              _withdrawalIdempotencyKey = null;
+                              _withdrawalIdempotencyAmount = null;
+                              if (!mounted) return;
+                              Navigator.pop(sheetContext);
+                              await _loadWallet();
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                  content: Text('Withdrawal request submitted.'),
+                                  backgroundColor: Colors.green,
+                                ),
+                              );
+                            } on ApiException catch (e) {
+                              setSheetState(() => errorMessage = e.message);
+                            } catch (e) {
+                              setSheetState(() => errorMessage =
+                                  'Withdrawal request failed: $e');
+                            } finally {
+                              if (mounted) {
+                                setState(() => _isWithdrawalSubmitting = false);
+                              }
+                            }
+                          },
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primaryPink,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(25),
+                      ),
+                    ),
+                    child: _isWithdrawalSubmitting
+                        ? const CircularProgressIndicator(color: Colors.white)
+                        : const Text('Request Withdrawal',
+                            style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16)),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
             ),
-            const SizedBox(height: 10),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -498,7 +696,12 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
             children: List.generate(items.length, (i) {
               final selected = _selectedIndex == i;
               return GestureDetector(
-                onTap: () => setState(() => _selectedIndex = i),
+                onTap: () {
+                  setState(() => _selectedIndex = i);
+                  // Refresh the authoritative KYC status when the profile tab
+                  // is opened (its KYC card can navigate to the KYC screen).
+                  if (items[i]['label'] == 'Profile') _loadKycStatus();
+                },
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),

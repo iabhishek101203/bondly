@@ -45,6 +45,7 @@ class BondlyUser(models.Model):
     role = models.CharField(
         max_length=10, choices=Role.choices, default=Role.LISTENER
     )
+    role_initialized = models.BooleanField(default=False)
 
     # ── KYC status mirror (Firestore is primary; Django is audit record) ──
     kyc_status = models.CharField(

@@ -11,6 +11,14 @@
 .svn/
 .swiftpm/
 migrate_working_dir/
+# Node.js dependencies
+node_modules/
+
+# Firebase emulator data
+.firebase/
+
+# Generated logs
+*.log
 
 # ── Secrets / Credentials (NEVER commit these) ──────────────────────
 .env

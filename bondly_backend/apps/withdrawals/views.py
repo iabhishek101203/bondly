@@ -8,7 +8,6 @@ GET  /api/withdrawals/history/  → current speaker's withdrawal history
 """
 
 import logging
-from decimal import Decimal
 
 from django.db import transaction
 from rest_framework import status
@@ -20,6 +19,10 @@ from .models import Withdrawal
 from .serializers import WithdrawalSerializer, WithdrawalRequestSerializer
 from apps.users.models import BondlyUser
 from apps.kyc.models import KycRequest
+from apps.wallet.services import (
+    DuplicateIdempotencyKey, InsufficientBalance, WalletError,
+    WalletNotActive, WalletService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,18 +35,33 @@ def _error(message, errors=None, status_code=status.HTTP_400_BAD_REQUEST):
     return Response({'success': False, 'message': message, 'errors': errors or {}}, status=status_code)
 
 
-def _get_kyc_bank_details(user: BondlyUser) -> dict:
-    """Pull bank details from the user's approved KYC record."""
+def _get_kyc_bank_details(user: BondlyUser):
+    """Return payout bank details from the user's APPROVED KYC record.
+
+    Completeness is verified independently of the KYC approval flag so that a
+    legacy approved record with blank mandatory bank fields can never reach
+    payout reservation. Only masked values (last-4, IFSC, bank name, UPI id)
+    are ever returned or logged — never full account numbers.
+    """
     try:
         kyc = KycRequest.objects.get(user=user, status=KycRequest.Status.APPROVED)
-        return {
-            'bank_name':          kyc.bank_name,
-            'bank_account_last4': kyc.bank_account_last4,
-            'ifsc_code':          kyc.ifsc_code,
-            'upi_id':             kyc.upi_id,
-        }
     except KycRequest.DoesNotExist:
-        return {}
+        return None
+
+    details = {
+        'bank_name':          (kyc.bank_name or '').strip(),
+        'bank_account_last4': (kyc.bank_account_last4 or '').strip(),
+        'ifsc_code':          (kyc.ifsc_code or '').strip(),
+        'upi_id':             (kyc.upi_id or '').strip(),
+    }
+    if not details['bank_account_last4'] or not details['ifsc_code'] \
+            or not details['bank_name']:
+        logger.warning(
+            'Approved KYC lacks mandatory bank details; withdrawal blocked: '
+            'user=%s', user.firebase_uid,
+        )
+        return None
+    return details
 
 
 # ── POST /api/withdrawals/request/ ───────────────────────────────────
@@ -52,16 +70,12 @@ def _get_kyc_bank_details(user: BondlyUser) -> dict:
 @permission_classes([IsAuthenticated])
 def request_withdrawal(request):
     """
-    Create a withdrawal request record in Django.
+    Reserve earnings and create a withdrawal record atomically.
 
     Pre-conditions:
       - User must be a speaker
       - KYC must be approved
-      - Flutter has already deducted earningTokens in Firestore
-        (via FirestoreService.requestWithdrawal) before calling this endpoint.
-
-    This endpoint records the admin-facing payout request so the finance
-    team can process the bank transfer.
+      - Wallet funds are available in the server-side ledger.
     """
     user: BondlyUser = request.user
 
@@ -81,32 +95,37 @@ def request_withdrawal(request):
         return _error('Invalid withdrawal data.', errors=serializer.errors)
 
     data = serializer.validated_data
-    token_amount = data['token_amount']
-    inr_amount   = Decimal(str(token_amount * 0.5))
-    fs_wid       = data.get('firestore_withdrawal_id', '')
-
     # ── Pull bank details from KYC record ────────────────────────────
     bank_details = _get_kyc_bank_details(user)
-
-    # ── Create withdrawal record atomically ───────────────────────────
-    with transaction.atomic():
-        withdrawal = Withdrawal.objects.create(
-            user=user,
-            token_amount=token_amount,
-            inr_amount=inr_amount,
-            firestore_withdrawal_id=fs_wid,
-            **bank_details,
+    if not bank_details:
+        return _error(
+            'Approved KYC bank details are unavailable.',
+            status_code=status.HTTP_403_FORBIDDEN,
         )
+
+    try:
+        withdrawal, already_processed = WalletService.reserve_withdrawal(
+            user=user,
+            token_amount=data['token_amount'],
+            idempotency_key=data['idempotency_key'],
+            bank_details=bank_details,
+        )
+    except InsufficientBalance as exc:
+        return _error(str(exc), status_code=status.HTTP_409_CONFLICT)
+    except (DuplicateIdempotencyKey, WalletError, WalletNotActive) as exc:
+        return _error(str(exc), status_code=status.HTTP_409_CONFLICT)
 
     logger.info(
         'Withdrawal requested: id=%d user=%s tokens=%d inr=%.2f',
-        withdrawal.id, user.firebase_uid, token_amount, inr_amount,
+        withdrawal.id, user.firebase_uid, withdrawal.token_amount, withdrawal.inr_amount,
     )
 
     return _success(
         data=WithdrawalSerializer(withdrawal).data,
-        message=f'Withdrawal of ₹{inr_amount:.0f} requested. Processing within 24 hours.',
-        status_code=status.HTTP_201_CREATED,
+        message='Withdrawal request already recorded.' if already_processed else (
+            f'Withdrawal of ₹{withdrawal.inr_amount:.0f} requested.'
+        ),
+        status_code=status.HTTP_200_OK if already_processed else status.HTTP_201_CREATED,
     )
 
 

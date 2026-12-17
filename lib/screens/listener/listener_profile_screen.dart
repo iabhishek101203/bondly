@@ -4,16 +4,51 @@ import 'package:flutter/material.dart';
 import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
+import '../../models/wallet_model.dart';
+import '../../models/daily_reward.dart';
+import '../../services/api_service.dart';
 import '../../services/firestore_service.dart';
 import '../add_tokens.dart';
 import '../landing_screen.dart';
 
-class ListenerProfileScreen extends StatelessWidget {
+class ListenerProfileScreen extends StatefulWidget {
   final UserModel currentUser;
   const ListenerProfileScreen({super.key, required this.currentUser});
 
   @override
+  State<ListenerProfileScreen> createState() => _ListenerProfileScreenState();
+}
+
+class _ListenerProfileScreenState extends State<ListenerProfileScreen> {
+  late Future<WalletSnapshot> _walletFuture;
+  // Streak comes from Django (GET /api/users/rewards/daily/status/), not the
+  // legacy Firestore UserModel.streak field.
+  late Future<DailyRewardStatus?> _rewardStatusFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _walletFuture = ApiService.instance.getWallet();
+    _rewardStatusFuture = _loadRewardStatus();
+  }
+
+  Future<DailyRewardStatus?> _loadRewardStatus() async {
+    try {
+      final response = await ApiService.instance.getDailyRewardStatus();
+      final data = response['data'];
+      if (data is Map) {
+        return DailyRewardStatus.fromJson(Map<String, dynamic>.from(data));
+      }
+    } on ApiException {
+      // Streak display degrades to 0; the claim flow on the home screen
+      // surfaces errors and retries on its own.
+    }
+    return null;
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final currentUser = widget.currentUser;
     return Scaffold(
       backgroundColor: const Color(0xFF0F0F1A),
       body: SafeArea(
@@ -64,11 +99,40 @@ class ListenerProfileScreen extends StatelessWidget {
               const SizedBox(height: 16),
 
               // Token balance
-              GestureDetector(
-                onTap: () => Navigator.push(context, MaterialPageRoute(
-                  builder: (_) => AddTokenScreen(currentBalance: currentUser.tokens, userName: currentUser.name),
-                )),
-                child: Container(
+              FutureBuilder<WalletSnapshot>(
+                future: _walletFuture,
+                builder: (context, snapshot) {
+                  final wallet = snapshot.data;
+                  final active = wallet?.isActive == true;
+                  final label = snapshot.connectionState == ConnectionState.waiting
+                      ? 'Loading'
+                      : snapshot.hasError
+                          ? 'Unavailable'
+                          : active
+                              ? '${wallet?.tokenBalance ?? 0}'
+                              : 'Pending review';
+                  return GestureDetector(
+                    onTap: () async {
+                      if (snapshot.hasError) {
+                        setState(() => _walletFuture = ApiService.instance.getWallet());
+                      } else if (active) {
+                        await Navigator.push(context, MaterialPageRoute(
+                          builder: (_) => AddTokenScreen(
+                            currentBalance: wallet?.tokenBalance ?? 0,
+                            userName: currentUser.name,
+                          ),
+                        ));
+                        if (mounted) {
+                          setState(() => _walletFuture = ApiService.instance.getWallet());
+                        }
+                      } else {
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                          content: Text('Wallet access is pending balance review.'),
+                          backgroundColor: Colors.orange,
+                        ));
+                      }
+                    },
+                    child: Container(
                   padding: const EdgeInsets.all(20),
                   decoration: BoxDecoration(
                     gradient: const LinearGradient(
@@ -92,7 +156,7 @@ class ListenerProfileScreen extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text('Token Balance', style: TextStyle(color: Colors.white54, fontSize: 12)),
-                          Text('${currentUser.tokens}',
+                          Text(label,
                               style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.bold)),
                         ],
                       ),
@@ -103,12 +167,14 @@ class ListenerProfileScreen extends StatelessWidget {
                           color: const Color(0xFFFFAB00),
                           borderRadius: BorderRadius.circular(20),
                         ),
-                        child: const Text('Add Tokens',
-                            style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 12)),
+                        child: Text(active ? 'Add Tokens' : 'Wallet status',
+                            style: const TextStyle(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 12)),
                       ),
                     ],
                   ),
-                ),
+                    ),
+                  );
+                },
               ),
               const SizedBox(height: 16),
 
@@ -117,7 +183,17 @@ class ListenerProfileScreen extends StatelessWidget {
                 children: [
                   _statCard('${currentUser.totalCalls}', 'Calls', '📞'),
                   const SizedBox(width: 12),
-                  _statCard('${currentUser.streak}🔥', 'Streak', ''),
+                  FutureBuilder<DailyRewardStatus?>(
+                    future: _rewardStatusFuture,
+                    builder: (context, snapshot) {
+                      final streak = snapshot.data?.streak ?? 0;
+                      final label = snapshot.connectionState ==
+                              ConnectionState.waiting
+                          ? '…'
+                          : '$streak🔥';
+                      return _statCard(label, 'Streak', '');
+                    },
+                  ),
                   const SizedBox(width: 12),
                   _statCard('${currentUser.favoriteUids.length}', 'Favorites', '❤️'),
                 ],

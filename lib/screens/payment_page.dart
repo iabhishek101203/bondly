@@ -7,9 +7,11 @@
 //   2. Flutter → Razorpay SDK checkout (user pays on Razorpay UI)
 //   3. Razorpay → POST /api/payments/webhook/ (server-to-server, primary path)
 //   4. Flutter → POST /api/payments/verify/   (client fallback, HMAC verified)
-//   5. Django verifies signature → credits tokens in Firestore
+//   5. Django verifies signature → credits tokens in the server wallet ledger
 //
-// Flutter NEVER directly credits tokens — only Django does after verification.
+// Flutter NEVER sends payment amounts or token credits — Django derives both
+// from its own package catalog after verification. Razorpay SDK checkout is
+// NOT yet integrated (see the stub block in _onPay).
 
 import 'package:bondly/utils/token_package.dart';
 import 'package:flutter/material.dart';
@@ -32,6 +34,10 @@ class _PaymentPageState extends State<PaymentPage> {
   bool _isProcessing = false;
   String? _errorMessage;
 
+  /// Reused across retries until an order is successfully created, so a
+  /// retried tap resumes the same server order instead of creating a new one.
+  String? _pendingOrderKey;
+
   final List<Map<String, dynamic>> _paymentMethods = [
     {'icon': Icons.account_balance_wallet_outlined, 'label': 'UPI'},
     {'icon': Icons.credit_card_outlined,            'label': 'Card'},
@@ -46,13 +52,14 @@ class _PaymentPageState extends State<PaymentPage> {
     });
 
     try {
-      // 1. Create Razorpay order via Django
+      // 1. Create Razorpay order via Django.
+      //    Only the package id and an idempotency key are sent — Django
+      //    prices the order and the token credit from its own catalog.
       final orderResponse = await _api.createPaymentOrder(
-        packageId:   widget.package.id,
-        tokens:      widget.package.tokens,
-        bonusTokens: widget.package.bonusTokens ?? 0,
-        amountPaise: (widget.package.priceInr * 100).toInt(),
+        packageId: widget.package.id,
+        idempotencyKey: _pendingOrderKey ??= ApiService.newIdempotencyKey(),
       );
+      _pendingOrderKey = null; // order created; a later purchase gets a fresh key
 
       final orderData   = orderResponse['data'] as Map<String, dynamic>;
       final orderId     = orderData['order_id']  as String;

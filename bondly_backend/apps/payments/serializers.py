@@ -19,11 +19,9 @@ class PaymentSerializer(serializers.ModelSerializer):
 
 
 class CreateOrderSerializer(serializers.Serializer):
-    """Validates the token package selection from Flutter."""
+    """Accept only a server-priced token package and retry key."""
     package_id   = serializers.CharField(max_length=20)
-    tokens       = serializers.IntegerField(min_value=1)
-    bonus_tokens = serializers.IntegerField(min_value=0, default=0)
-    amount_paise = serializers.IntegerField(min_value=100)  # min ₹1
+    idempotency_key = serializers.CharField(max_length=160)
 
 
 class VerifyPaymentSerializer(serializers.Serializer):

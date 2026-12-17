@@ -29,4 +29,5 @@ urlpatterns = [
     path('api/kyc/',         include('apps.kyc.urls')),
     path('api/payments/',    include('apps.payments.urls')),
     path('api/withdrawals/', include('apps.withdrawals.urls')),
+    path('api/wallet/',     include('apps.wallet.urls')),
 ]

@@ -1,14 +1,48 @@
+import logging
+
 from django.contrib import admin
+
 from .models import BondlyUser, DailyRewardLog
+
+logger = logging.getLogger(__name__)
 
 
 @admin.register(BondlyUser)
 class BondlyUserAdmin(admin.ModelAdmin):
-    list_display = ['firebase_uid', 'name', 'email', 'role', 'kyc_status', 'created_at']
-    list_filter = ['role', 'kyc_status', 'is_active']
+    list_display = ['firebase_uid', 'name', 'email', 'role', 'kyc_status', 'role_initialized', 'created_at']
+    list_filter = ['role', 'kyc_status', 'role_initialized', 'is_active']
     search_fields = ['firebase_uid', 'name', 'email', 'phone']
     readonly_fields = ['firebase_uid', 'created_at', 'updated_at']
     ordering = ['-created_at']
+
+    actions = ['grant_speaker_access', 'revoke_speaker_access']
+
+    @admin.action(description='🎙️ Grant speaker access (trusted staff approval)')
+    def grant_speaker_access(self, request, queryset):
+        granted = 0
+        for user in queryset.exclude(role=BondlyUser.Role.SPEAKER):
+            user.role = BondlyUser.Role.SPEAKER
+            user.role_initialized = True
+            user.save(update_fields=['role', 'role_initialized', 'updated_at'])
+            granted += 1
+            logger.info(
+                'Speaker role granted by staff: user=%s staff=%s',
+                user.firebase_uid, getattr(request.user, 'username', 'unknown'),
+            )
+        self.message_user(request, f'{granted} user(s) granted speaker access.')
+
+    @admin.action(description='↩️ Revoke speaker access')
+    def revoke_speaker_access(self, request, queryset):
+        revoked = 0
+        for user in queryset.filter(role=BondlyUser.Role.SPEAKER):
+            user.role = BondlyUser.Role.LISTENER
+            user.save(update_fields=['role', 'updated_at'])
+            revoked += 1
+            logger.info(
+                'Speaker role revoked by staff: user=%s staff=%s',
+                user.firebase_uid, getattr(request.user, 'username', 'unknown'),
+            )
+        self.message_user(request, f'{revoked} user(s) reverted to listener.')
 
 
 @admin.register(DailyRewardLog)

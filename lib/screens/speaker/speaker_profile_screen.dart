@@ -9,7 +9,17 @@ import '../speaker/speaker_kyc_screen.dart';
 
 class SpeakerProfileScreen extends StatelessWidget {
   final UserModel currentUser;
-  const SpeakerProfileScreen({super.key, required this.currentUser});
+
+  /// Authoritative KYC status from Django (GET /api/kyc/status/), passed in
+  /// by SpeakerDashboard. Null while loading/unavailable → badge shows
+  /// "Unverified"; it never assumes approval.
+  final String? kycStatus;
+
+  const SpeakerProfileScreen({
+    super.key,
+    required this.currentUser,
+    this.kycStatus,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -61,7 +71,7 @@ class SpeakerProfileScreen extends StatelessWidget {
                           ),
                         ),
                         const SizedBox(width: 10),
-                        _kycBadge(currentUser.kycStatus),
+                        _kycBadge(kycStatus ?? 'none'),
                       ],
                     ),
                   ],

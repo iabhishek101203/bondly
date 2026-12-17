@@ -4,13 +4,14 @@ import 'package:flutter/material.dart';
 import '../../utils/colors.dart';
 import '../../models/user_model.dart';
 import '../../models/gift_model.dart';
-import '../../services/firestore_service.dart';
+import '../../models/wallet_model.dart';
+import '../../services/api_service.dart';
 
 class GiftPanel extends StatefulWidget {
   final UserModel currentUser;
   final String speakerUid;
   final String roomId;
-  final void Function(GiftItem gift) onGiftSent;
+  final void Function(GiftItem gift, bool animationPublished) onGiftSent;
 
   const GiftPanel({
     super.key,
@@ -25,15 +26,19 @@ class GiftPanel extends StatefulWidget {
 }
 
 class _GiftPanelState extends State<GiftPanel> with SingleTickerProviderStateMixin {
-  final FirestoreService _fs = FirestoreService();
   late TabController _tabController;
   GiftItem? _selectedGift;
+  WalletSnapshot? _wallet;
+  String? _walletError;
+  String? _pendingIdempotencyKey;
+  bool _isWalletLoading = true;
   bool _isSending = false;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
+    _loadWallet();
   }
 
   @override
@@ -44,34 +49,60 @@ class _GiftPanelState extends State<GiftPanel> with SingleTickerProviderStateMix
 
   Future<void> _sendGift() async {
     if (_selectedGift == null) return;
-    if (widget.currentUser.tokens < _selectedGift!.tokens) {
-      Navigator.pop(context);
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-        content: Text('Not enough tokens! Buy more to send gifts.'),
-        backgroundColor: Colors.redAccent,
-      ));
+    if (_wallet == null || !_wallet!.isActive) {
+      _showError(_walletError ?? 'Wallet is locked pending balance review.');
       return;
     }
 
     setState(() => _isSending = true);
     try {
-      await _fs.sendGift(
-        toUid: widget.speakerUid,
+      final response = await ApiService.instance.sendGift(
+        speakerUid: widget.speakerUid,
         roomId: widget.roomId,
-        gift: _selectedGift!,
-        senderName: widget.currentUser.name,
+        giftId: _selectedGift!.id,
+        idempotencyKey: _pendingIdempotencyKey ??=
+            ApiService.newIdempotencyKey(),
       );
       if (!mounted) return;
-      widget.onGiftSent(_selectedGift!);
+      final data = Map<String, dynamic>.from(response['data'] as Map);
+      final wallet = Map<String, dynamic>.from(data['wallet'] as Map);
+      _wallet = WalletSnapshot.fromJson(wallet);
+      widget.onGiftSent(
+        _selectedGift!,
+        data['animation_published'] as bool? ?? false,
+      );
+      _pendingIdempotencyKey = null;
       Navigator.pop(context);
+    } on ApiException catch (e) {
+      _showError(e.message);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString()), backgroundColor: Colors.redAccent),
-      );
+      _showError('Could not send gift: $e');
     } finally {
       if (mounted) setState(() => _isSending = false);
     }
+  }
+
+  Future<void> _loadWallet() async {
+    setState(() {
+      _isWalletLoading = true;
+      _walletError = null;
+    });
+    try {
+      final wallet = await ApiService.instance.getWallet();
+      if (mounted) setState(() => _wallet = wallet);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _walletError = e.message);
+    } finally {
+      if (mounted) setState(() => _isWalletLoading = false);
+    }
+  }
+
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.redAccent),
+    );
   }
 
   @override
@@ -111,9 +142,19 @@ class _GiftPanelState extends State<GiftPanel> with SingleTickerProviderStateMix
                     children: [
                       const Text('🪙', style: TextStyle(fontSize: 13)),
                       const SizedBox(width: 4),
-                      Text('${widget.currentUser.tokens}',
-                          style: const TextStyle(
-                              color: Color(0xFFFFAB00), fontWeight: FontWeight.bold, fontSize: 12)),
+                      if (_isWalletLoading)
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else if (_wallet?.isActive == true)
+                        Text('${_wallet?.tokenBalance ?? 0}',
+                            style: const TextStyle(
+                                color: Color(0xFFFFAB00), fontWeight: FontWeight.bold, fontSize: 12))
+                      else
+                        const Text('Locked',
+                            style: TextStyle(color: Colors.orange, fontSize: 11)),
                     ],
                   ),
                 ),
@@ -188,10 +229,16 @@ class _GiftPanelState extends State<GiftPanel> with SingleTickerProviderStateMix
 
   Widget _buildGiftItem(GiftItem gift) {
     final selected = _selectedGift?.id == gift.id;
-    final canAfford = widget.currentUser.tokens >= gift.tokens;
+    final canAfford = _wallet?.isActive == true &&
+        (_wallet?.tokenBalance ?? 0) >= gift.tokens;
 
     return GestureDetector(
-      onTap: canAfford ? () => setState(() => _selectedGift = gift) : null,
+      onTap: canAfford
+          ? () => setState(() {
+                _selectedGift = gift;
+                _pendingIdempotencyKey = null;
+              })
+          : null,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 200),
         decoration: BoxDecoration(

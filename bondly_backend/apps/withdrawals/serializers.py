@@ -17,7 +17,7 @@ class WithdrawalSerializer(serializers.ModelSerializer):
 class WithdrawalRequestSerializer(serializers.Serializer):
     """Validates data Flutter sends when requesting a withdrawal."""
     token_amount            = serializers.IntegerField(min_value=1000)  # min 1000 tokens = ₹500
-    firestore_withdrawal_id = serializers.CharField(max_length=128, required=False, allow_blank=True)
+    idempotency_key = serializers.CharField(max_length=160)
 
     def validate_token_amount(self, value):
         inr = value * 0.5

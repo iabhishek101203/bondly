@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../services/firestore_service.dart';
+import '../services/api_service.dart';
 import '../utils/colors.dart';
 import '../widgets/custom_button.dart';
 import '../widgets/custom_text_field.dart';
@@ -78,6 +79,12 @@ class _UserRegistrationScreenState extends State<UserRegistrationScreen> {
         gender: _selectedGender,
         preference: _selectedPreference,
       );
+      try {
+        await ApiService.instance.initializeWallet();
+        await ApiService.instance.updateMe({'role': widget.role});
+      } on ApiException catch (e) {
+        _showSnack('Account created, but wallet setup is pending: ${e.message}', isError: true);
+      }
       if (!mounted) return;
       Navigator.pushReplacement(
         context,

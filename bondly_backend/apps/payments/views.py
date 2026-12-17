@@ -19,6 +19,7 @@ import hmac
 import logging
 
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework import status
@@ -28,7 +29,9 @@ from rest_framework.response import Response
 
 from .models import Payment
 from .serializers import PaymentSerializer, CreateOrderSerializer, VerifyPaymentSerializer
+from .catalog import TOKEN_PACKAGES
 from apps.users.models import BondlyUser
+from apps.wallet.services import WalletService
 
 logger = logging.getLogger(__name__)
 
@@ -55,38 +58,22 @@ def _verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -
     """HMAC-SHA256 signature verification as per Razorpay docs."""
     key_secret = settings.RAZORPAY_KEY_SECRET
     if not key_secret:
-        if settings.DEBUG:
-            logger.warning('Razorpay secret not set — skipping signature check in DEBUG mode.')
-            return True
         return False
     message = f'{order_id}|{payment_id}'.encode()
     expected = hmac.new(key_secret.encode(), message, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
 
 
-def _credit_tokens_firestore(firebase_uid: str, tokens: int, payment_id: str):
-    """
-    Credit tokens to the user's Firestore document.
-    Called only after signature verification.
-    Uses firebase-admin SDK (already initialised by authentication.py).
-    """
-    try:
-        from firebase_admin import firestore as fs_admin
-        db = fs_admin.client()
-        user_ref = db.collection('users').document(firebase_uid)
-        user_ref.update({
-            'tokens': fs_admin.firestore.Increment(tokens),
-        })
-        logger.info(
-            'Firestore token credit: uid=%s tokens=%d payment=%s',
-            firebase_uid, tokens, payment_id
-        )
-    except Exception as exc:
-        logger.error(
-            'Failed to credit tokens in Firestore for uid=%s payment=%s: %s',
-            firebase_uid, payment_id, exc
-        )
-        raise
+def _gateway_payment_matches(payment, payment_id):
+    """Confirm the SDK callback references a captured, correctly priced order."""
+    razorpay_payment = _get_razorpay_client().payment.fetch(payment_id)
+    return (
+        razorpay_payment.get('id') == payment_id
+        and razorpay_payment.get('order_id') == payment.razorpay_order_id
+        and razorpay_payment.get('status') == 'captured'
+        and razorpay_payment.get('amount') == payment.amount_paise
+        and razorpay_payment.get('currency') == 'INR'
+    )
 
 
 # ── POST /api/payments/create-order/ ─────────────────────────────────
@@ -105,49 +92,64 @@ def create_order(request):
         return _error('Invalid order data.', errors=serializer.errors)
 
     data = serializer.validated_data
+    package = TOKEN_PACKAGES.get(data['package_id'])
+    if package is None:
+        return _error('Unknown token package.')
 
+    created = False
     try:
         client = _get_razorpay_client()
-        rz_order = client.order.create({
-            'amount':   data['amount_paise'],
-            'currency': 'INR',
-            'receipt':  f'bondly_{user.firebase_uid[:8]}_{data["package_id"]}',
-            'notes': {
-                'firebase_uid': user.firebase_uid,
-                'package_id':   data['package_id'],
-                'tokens':       str(data['tokens']),
-                'bonus_tokens': str(data['bonus_tokens']),
-            }
-        })
+        with transaction.atomic():
+            user = BondlyUser.objects.select_for_update().get(pk=user.pk)
+            payment = Payment.objects.filter(
+                user=user, idempotency_key=data['idempotency_key']
+            ).first()
+            if payment is None:
+                rz_order = client.order.create({
+                    'amount': package['amount_paise'],
+                    'currency': 'INR',
+                    'receipt': f'bondly_{user.firebase_uid[:8]}_{data["idempotency_key"][:20]}',
+                    'notes': {
+                        'firebase_uid': user.firebase_uid,
+                        'package_id': data['package_id'],
+                    },
+                })
+                payment = Payment.objects.create(
+                    user=user,
+                    razorpay_order_id=rz_order['id'],
+                    package_id=data['package_id'],
+                    tokens=package['tokens'],
+                    bonus_tokens=package['bonus_tokens'],
+                    amount_paise=package['amount_paise'],
+                    idempotency_key=data['idempotency_key'],
+                    status=Payment.Status.CREATED,
+                )
+                created = True
+            elif payment.package_id != data['package_id']:
+                return _error('Idempotency key belongs to a different package.', status_code=status.HTTP_409_CONFLICT)
     except ValueError as exc:
         return _error(str(exc), status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+    except Payment.DoesNotExist:
+        return _error('Payment order could not be created.', status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
     except Exception as exc:
         logger.error('Razorpay order creation failed: %s', exc)
         return _error('Payment service unavailable.', status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-    # Record in Django (status=CREATED, not yet COMPLETED)
-    payment = Payment.objects.create(
-        user=user,
-        razorpay_order_id=rz_order['id'],
-        package_id=data['package_id'],
-        tokens=data['tokens'],
-        bonus_tokens=data['bonus_tokens'],
-        amount_paise=data['amount_paise'],
-        status=Payment.Status.CREATED,
+    logger.info(
+        'Payment order ready: order=%s user=%s',
+        payment.razorpay_order_id, user.firebase_uid,
     )
-
-    logger.info('Payment order created: order=%s user=%s', rz_order['id'], user.firebase_uid)
 
     return _success(
         data={
-            'order_id':    rz_order['id'],
-            'amount':      data['amount_paise'],
+            'order_id':    payment.razorpay_order_id,
+            'amount':      payment.amount_paise,
             'currency':    'INR',
             'key_id':      settings.RAZORPAY_KEY_ID,   # public key only — safe to send
             'payment_id':  payment.id,                  # Django record ID
         },
         message='Order created.',
-        status_code=status.HTTP_201_CREATED,
+        status_code=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )
 
 
@@ -180,6 +182,11 @@ def verify_payment(request):
 
     # Already processed — idempotent response
     if payment.status == Payment.Status.COMPLETED and payment.tokens_credited:
+        if payment.razorpay_payment_id != payment_id:
+            return _error(
+                'Order was already completed for another payment.',
+                status_code=status.HTTP_409_CONFLICT,
+            )
         return _success(
             data={
                 'tokens_awarded': payment.total_tokens,
@@ -188,29 +195,50 @@ def verify_payment(request):
             message=f'+{payment.total_tokens} tokens already credited.',
         )
 
-    # Verify HMAC signature
+    # Verify HMAC signature and the captured amount at Razorpay.
     if not _verify_razorpay_signature(order_id, payment_id, signature):
-        payment.status = Payment.Status.FAILED
-        payment.save(update_fields=['status'])
         logger.warning('Invalid Razorpay signature: order=%s user=%s', order_id, user.firebase_uid)
         return _error('Payment signature verification failed.', status_code=status.HTTP_400_BAD_REQUEST)
 
-    # Credit tokens in Firestore
     try:
-        _credit_tokens_firestore(user.firebase_uid, payment.total_tokens, payment_id)
+        if not _gateway_payment_matches(payment, payment_id):
+            return _error('Razorpay payment is not captured for this order.', status_code=status.HTTP_400_BAD_REQUEST)
     except Exception:
+        logger.exception('Could not verify captured Razorpay payment %s.', payment_id)
         return _error(
-            'Token credit failed. Contact support with payment ID: ' + payment_id,
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            'Payment verification service unavailable.',
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    # Mark payment completed
-    payment.razorpay_payment_id = payment_id
-    payment.razorpay_signature  = signature
-    payment.status              = Payment.Status.COMPLETED
-    payment.tokens_credited     = True
-    payment.completed_at        = timezone.now()
-    payment.save()
+    try:
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            if payment.tokens_credited:
+                return _success(data={
+                    'tokens_awarded': payment.total_tokens,
+                    'already_processed': True,
+                }, message='Payment already credited.')
+            if payment.razorpay_payment_id and payment.razorpay_payment_id != payment_id:
+                return _error(
+                    'Order is already associated with another payment.',
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+            payment.razorpay_payment_id = payment_id
+            payment.razorpay_signature = signature
+            WalletService.credit_payment(payment=payment)
+            payment.status = Payment.Status.COMPLETED
+            payment.tokens_credited = True
+            payment.completed_at = timezone.now()
+            payment.save(update_fields=[
+                'razorpay_payment_id', 'razorpay_signature', 'status',
+                'tokens_credited', 'completed_at',
+            ])
+    except Exception:
+        logger.exception('Wallet credit failed for payment %s.', payment_id)
+        return _error(
+            'Verified payment could not be credited. Contact support with payment ID: ' + payment_id,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
 
     logger.info(
         'Payment verified: order=%s payment=%s tokens=%d user=%s',
@@ -238,21 +266,21 @@ def razorpay_webhook(request):
     URL: https://YOUR_DOMAIN/api/payments/webhook/
     Events: payment.captured
 
-    This is the authoritative token-crediting path. The /verify/ endpoint
-    above is a client-side fallback for when webhooks are delayed.
+    This is the authoritative token-crediting path.     The /verify/ endpoint is an authenticated fallback when webhooks are delayed.
     """
     webhook_secret = settings.RAZORPAY_WEBHOOK_SECRET
 
-    # Verify webhook signature
-    if webhook_secret:
-        raw_body  = request.body
-        sig_header = request.META.get('HTTP_X_RAZORPAY_SIGNATURE', '')
-        expected   = hmac.new(
-            webhook_secret.encode(), raw_body, hashlib.sha256
-        ).hexdigest()
-        if not hmac.compare_digest(expected, sig_header):
-            logger.warning('Invalid Razorpay webhook signature')
-            return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
+    if not webhook_secret:
+        logger.error('Razorpay webhook secret is not configured.')
+        return Response({'error': 'Webhook verification is not configured.'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    raw_body = request.body
+    sig_header = request.META.get('HTTP_X_RAZORPAY_SIGNATURE', '')
+    expected = hmac.new(
+        webhook_secret.encode(), raw_body, hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(expected, sig_header):
+        logger.warning('Invalid Razorpay webhook signature')
+        return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
 
     event = request.data.get('event', '')
     if event != 'payment.captured':
@@ -263,38 +291,45 @@ def razorpay_webhook(request):
     payment_obj = payload.get('payment', {}).get('entity', {})
     order_id    = payment_obj.get('order_id', '')
     payment_id  = payment_obj.get('id', '')
-    notes       = payment_obj.get('notes', {})
-    firebase_uid = notes.get('firebase_uid', '')
-
-    if not order_id or not firebase_uid:
-        logger.error('Webhook missing order_id or firebase_uid: %s', request.data)
+    if not order_id or not payment_id:
+        logger.error('Webhook missing order_id or payment_id.')
         return Response({'error': 'Missing data'}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Find the payment record
     try:
         payment = Payment.objects.get(razorpay_order_id=order_id)
     except Payment.DoesNotExist:
         logger.error('Webhook: payment not found for order %s', order_id)
         return Response({'error': 'Payment not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    # Idempotency: skip if already credited
-    if payment.tokens_credited:
-        return Response({'received': True, 'already_processed': True}, status=status.HTTP_200_OK)
+    if (
+        payment_obj.get('amount') != payment.amount_paise
+        or payment_obj.get('currency') != 'INR'
+        or payment_obj.get('status') != 'captured'
+    ):
+        return Response({'error': 'Captured payment does not match order.'}, status=status.HTTP_400_BAD_REQUEST)
 
-    # Credit tokens in Firestore
     try:
-        _credit_tokens_firestore(firebase_uid, payment.total_tokens, payment_id)
-    except Exception as exc:
-        logger.error('Webhook Firestore credit failed: %s', exc)
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            if payment.tokens_credited:
+                if payment.razorpay_payment_id != payment_id:
+                    return Response({'error': 'Order was credited for another payment.'}, status=status.HTTP_409_CONFLICT)
+                return Response({'received': True, 'already_processed': True}, status=status.HTTP_200_OK)
+            if payment.razorpay_payment_id and payment.razorpay_payment_id != payment_id:
+                return Response({'error': 'Order is associated with another payment.'}, status=status.HTTP_409_CONFLICT)
+            payment.razorpay_payment_id = payment_id
+            WalletService.credit_payment(payment=payment)
+            payment.status = Payment.Status.COMPLETED
+            payment.tokens_credited = True
+            payment.completed_at = timezone.now()
+            payment.save(update_fields=[
+                'razorpay_payment_id', 'status', 'tokens_credited', 'completed_at',
+            ])
+    except Exception:
+        logger.exception('Webhook wallet credit failed for order %s.', order_id)
         return Response({'error': 'Credit failed'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-    payment.razorpay_payment_id = payment_id
-    payment.status              = Payment.Status.COMPLETED
-    payment.tokens_credited     = True
-    payment.completed_at        = timezone.now()
-    payment.save()
-
-    logger.info('Webhook processed: order=%s tokens=%d user=%s', order_id, payment.total_tokens, firebase_uid)
+    logger.info('Webhook processed: order=%s tokens=%d', order_id, payment.total_tokens)
     return Response({'received': True}, status=status.HTTP_200_OK)
 
 

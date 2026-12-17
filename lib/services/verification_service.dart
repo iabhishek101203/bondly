@@ -5,6 +5,7 @@
 // The old version pointed at a dead localhost:5000 — now uses ApiService.
 
 import 'api_service.dart';
+import '../models/kyc_status.dart';
 
 class VerificationService {
   VerificationService._();
@@ -19,6 +20,18 @@ class VerificationService {
   Future<Map<String, dynamic>> getKycStatus() async {
     final response = await _api.getKycStatus();
     return response['data'] as Map<String, dynamic>;
+  }
+
+  /// Typed variant of [getKycStatus] backed by GET /api/kyc/status/.
+  /// Throws [ApiException] on auth/network/server failure — callers must
+  /// treat that as "status unknown" and keep withdrawals locked.
+  Future<KycStatusSnapshot> fetchKycStatus() async {
+    final response = await _api.getKycStatus();
+    final data = response['data'];
+    if (data is! Map) {
+      throw const ApiException(statusCode: 0, message: 'Malformed KYC status response.');
+    }
+    return KycStatusSnapshot.fromJson(Map<String, dynamic>.from(data));
   }
 
   // ── Submit KYC ──────────────────────────────────────────────────────

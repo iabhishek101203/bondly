@@ -5,7 +5,6 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../models/user_model.dart';
 import '../models/room_model.dart';
 import '../models/call_model.dart';
-import '../models/gift_model.dart';
 
 class FirestoreService {
   final FirebaseFirestore _db = FirebaseFirestore.instance;
@@ -58,12 +57,6 @@ class FirestoreService {
         'role': role,
         'gender': gender,
         'preference': preference,
-        'kycStatus': 'none',
-        'tokens': 50,
-        'earningTokens': 0,
-        'totalWithdrawn': 0,
-        'streak': 0,
-        'lastCallDate': null,
         'interests': interests,
         'isOnline': true,
         'isLive': false,
@@ -221,102 +214,12 @@ class FirestoreService {
     });
   }
 
-  // ── Gifts ───────────────────────────────────────────────────────────
-
-  Future<void> sendGift({
-    required String toUid,
-    required String roomId,
-    required GiftItem gift,
-    required String senderName,
-  }) async {
-    // Check balance
-    final snap = await _db.collection('users').doc(_uid).get();
-    final balance = (snap.data()?['tokens'] ?? 0) as int;
-    if (balance < gift.tokens) throw Exception('Insufficient tokens.');
-
-    final batch = _db.batch();
-
-    // Deduct from listener
-    batch.update(_db.collection('users').doc(_uid), {
-      'tokens': FieldValue.increment(-gift.tokens),
-    });
-
-    // Credit 50% to speaker
-    final speakerEarning = (gift.tokens * 0.5).floor();
-    batch.update(_db.collection('users').doc(toUid), {
-      'earningTokens': FieldValue.increment(speakerEarning),
-    });
-
-    // Log gift in room
-    batch.set(_db.collection('rooms').doc(roomId).collection('gifts').doc(), {
-      'fromUid': _uid,
-      'fromName': senderName,
-      'toUid': toUid,
-      'giftId': gift.id,
-      'giftName': gift.name,
-      'giftEmoji': gift.emoji,
-      'tokens': gift.tokens,
-      'timestamp': FieldValue.serverTimestamp(),
-    });
-
-    // Update room gift total
-    batch.update(_db.collection('rooms').doc(roomId), {
-      'totalGiftsReceived': FieldValue.increment(gift.tokens),
-    });
-
-    // Log commission in ledger
-    batch.set(_db.collection('commissions').doc(), {
-      'fromUid': _uid,
-      'toUid': toUid,
-      'type': 'gift',
-      'totalTokens': gift.tokens,
-      'speakerShare': speakerEarning,
-      'platformShare': gift.tokens - speakerEarning,
-      'timestamp': FieldValue.serverTimestamp(),
-    });
-
-    await batch.commit();
-  }
-
   /// Stream of recent gifts in a room (for live gift animations)
   Stream<List<Map<String, dynamic>>> getRoomGifts(String roomId) {
     return _db.collection('rooms').doc(roomId).collection('gifts')
         .orderBy('timestamp', descending: true).limit(20)
         .snapshots()
         .map((snap) => snap.docs.map((d) => d.data()).toList());
-  }
-
-  // ── Withdrawal (Speaker) ────────────────────────────────────────────
-
-  Future<void> requestWithdrawal(int tokenAmount) async {
-    final snap = await _db.collection('users').doc(_uid).get();
-    final balance = (snap.data()?['earningTokens'] ?? 0) as int;
-    final inrAmount = tokenAmount * 0.5;
-
-    if (balance < tokenAmount) throw Exception('Insufficient earning balance.');
-    if (inrAmount < 500) throw Exception('Minimum withdrawal is ₹500.');
-
-    await _db.collection('withdrawals').add({
-      'speakerUid': _uid,
-      'tokenAmount': tokenAmount,
-      'inrAmount': inrAmount,
-      'status': 'pending',
-      'requestedAt': FieldValue.serverTimestamp(),
-    });
-
-    // Hold the tokens (deduct from earningTokens)
-    await _db.collection('users').doc(_uid).update({
-      'earningTokens': FieldValue.increment(-tokenAmount),
-      'totalWithdrawn': FieldValue.increment(tokenAmount),
-    });
-  }
-
-  Stream<List<Map<String, dynamic>>> getWithdrawalHistory() {
-    return _db.collection('withdrawals')
-        .where('speakerUid', isEqualTo: _uid)
-        .orderBy('requestedAt', descending: true)
-        .snapshots()
-        .map((snap) => snap.docs.map((d) => {...d.data(), 'id': d.id}).toList());
   }
 
   // ── Call History ────────────────────────────────────────────────────
@@ -347,50 +250,6 @@ class FirestoreService {
       'totalCalls': FieldValue.increment(1),
       if (!isMissed) 'totalMinutes': FieldValue.increment((durationSeconds / 60).ceil()),
     });
-  }
-
-  // ── Daily Rewards ───────────────────────────────────────────────────
-
-  Future<void> claimDailyReward() async {
-    final docRef = _db.collection('users').doc(_uid);
-    await _db.runTransaction((transaction) async {
-      final snapshot = await transaction.get(docRef);
-      if (!snapshot.exists) throw Exception('User does not exist!');
-      final user = UserModel.fromMap(snapshot.data()!, snapshot.id);
-      final now = DateTime.now();
-      final lastDate = user.lastCallDate;
-      if (lastDate != null && lastDate.year == now.year &&
-          lastDate.month == now.month && lastDate.day == now.day) {
-        throw Exception('Already claimed today.');
-      }
-      int newStreak = user.streak;
-      if (lastDate != null) {
-        final diff = now.difference(lastDate).inDays;
-        newStreak = diff == 1 ? newStreak + 1 : 1;
-      } else {
-        newStreak = 1;
-      }
-      int addedTokens = 10;
-      if (newStreak % 3 == 0) addedTokens += 25;
-      transaction.update(docRef, {
-        'tokens': FieldValue.increment(addedTokens),
-        'streak': newStreak,
-        'lastCallDate': FieldValue.serverTimestamp(),
-      });
-    });
-  }
-
-  // ── Tokens ──────────────────────────────────────────────────────────
-
-  Future<void> addTokens(int amount) async {
-    await _db.collection('users').doc(_uid).update({'tokens': FieldValue.increment(amount)});
-  }
-
-  Future<void> deductTokens(int amount) async {
-    final snap = await _db.collection('users').doc(_uid).get();
-    final current = (snap.data()?['tokens'] ?? 0) as int;
-    if (current < amount) throw Exception('Insufficient tokens.');
-    await _db.collection('users').doc(_uid).update({'tokens': FieldValue.increment(-amount)});
   }
 
   // ── Sign Out ────────────────────────────────────────────────────────

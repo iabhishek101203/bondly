@@ -15,7 +15,10 @@ Flow:
   Flutter  →  POST /api/payments/verify/         →  final client-side confirmation
 """
 
+import uuid
+
 from django.db import models
+from django.db.models import Q
 from apps.users.models import BondlyUser
 
 
@@ -39,6 +42,9 @@ class Payment(models.Model):
     razorpay_order_id   = models.CharField(max_length=64, unique=True, db_index=True)
     razorpay_payment_id = models.CharField(max_length=64, blank=True, default='', db_index=True)
     razorpay_signature  = models.CharField(max_length=256, blank=True, default='')
+    idempotency_key = models.CharField(
+        max_length=160, unique=True, default=uuid.uuid4
+    )
 
     # What the user is buying
     package_id    = models.CharField(max_length=20)   # e.g. 'popular', 'value'
@@ -60,6 +66,13 @@ class Payment(models.Model):
         db_table   = 'payments'
         verbose_name = 'Payment'
         ordering   = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['razorpay_payment_id'],
+                condition=~Q(razorpay_payment_id=''),
+                name='uniq_nonempty_razorpay_payment_id',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.user} | ₹{self.amount_paise // 100} | {self.status}'
