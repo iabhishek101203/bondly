@@ -4,12 +4,22 @@ On save, the admin action syncs kycStatus back to the BondlyUser record.
 """
 
 import logging
-from django.contrib import admin
+from django.contrib import admin, messages
+from django.core.exceptions import ValidationError
 from django.utils import timezone
 from .models import KycRequest
 from apps.users.models import BondlyUser
 
 logger = logging.getLogger(__name__)
+
+
+def _kyc_bank_details_complete(kyc: KycRequest) -> bool:
+    """Mandatory payout fields must be present and non-blank."""
+    return bool(
+        (kyc.bank_name or '').strip()
+        and (kyc.bank_account_last4 or '').strip()
+        and (kyc.ifsc_code or '').strip()
+    )
 
 
 def _sync_user_kyc_status(kyc: KycRequest):
@@ -60,6 +70,11 @@ class KycRequestAdmin(admin.ModelAdmin):
         if change and 'status' in form.changed_data:
             obj.reviewed_at = timezone.now()
             obj.reviewed_by = request.user.username
+        if obj.status == KycRequest.Status.APPROVED and not _kyc_bank_details_complete(obj):
+            raise ValidationError(
+                'Cannot approve KYC with missing mandatory bank details '
+                '(bank name, account last-4, IFSC).'
+            )
         super().save_model(request, obj, form, change)
         _sync_user_kyc_status(obj)
 
@@ -68,13 +83,24 @@ class KycRequestAdmin(admin.ModelAdmin):
 
     @admin.action(description='✅ Approve selected KYC requests')
     def approve_kyc(self, request, queryset):
+        approved = 0
+        blocked = 0
         for kyc in queryset:
+            if not _kyc_bank_details_complete(kyc):
+                blocked += 1
+                self.message_user(
+                    request,
+                    f'KYC for {kyc.user} lacks mandatory bank details; approval blocked.',
+                    level=messages.ERROR,
+                )
+                continue
             kyc.status = KycRequest.Status.APPROVED
             kyc.reviewed_at = timezone.now()
             kyc.reviewed_by = request.user.username
             kyc.save()
             _sync_user_kyc_status(kyc)
-        self.message_user(request, f'{queryset.count()} KYC request(s) approved.')
+            approved += 1
+        self.message_user(request, f'{approved} KYC request(s) approved; {blocked} blocked.')
 
     @admin.action(description='❌ Reject selected KYC requests')
     def reject_kyc(self, request, queryset):

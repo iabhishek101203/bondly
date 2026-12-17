@@ -37,6 +37,7 @@ INSTALLED_APPS = [
     'apps.kyc',
     'apps.payments',
     'apps.withdrawals',
+    'apps.wallet',
 ]
 
 # ── Middleware ────────────────────────────────────────────────────────
@@ -121,7 +122,12 @@ USE_TZ = True
 # ── Static / Media ────────────────────────────────────────────────────
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+# Django 5.1+ removed STATICFILES_STORAGE; storages are configured via the
+# STORAGES mapping. WhiteNoise keeps compressed, hashed manifest serving.
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+}
 
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'mediafiles'
@@ -194,6 +200,11 @@ AGORA_APP_CERTIFICATE = os.environ.get('AGORA_APP_CERTIFICATE', '')
 RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '')
 RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '')
 RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '')
+
+# New-account signup bonus is opt-in and gated by Firebase account creation time.
+# Legacy wallets remain locked until their opening balances are reviewed.
+WALLET_SIGNUP_BONUS_FROM = os.environ.get('WALLET_SIGNUP_BONUS_FROM', '')
+WALLET_SIGNUP_BONUS_TOKENS = int(os.environ.get('WALLET_SIGNUP_BONUS_TOKENS', '50'))
 
 # ── Persona (KYC) ─────────────────────────────────────────────────────
 PERSONA_API_KEY = os.environ.get('PERSONA_API_KEY', '')

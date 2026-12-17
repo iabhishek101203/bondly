@@ -25,8 +25,12 @@ class Room(models.Model):
         SINGING = 'singing', 'Singing'
         GAMES   = 'games',   'Games'
 
-    # Firestore document ID — kept in sync
-    firestore_id = models.CharField(max_length=128, unique=True, blank=True, default='')
+    # Firestore document ID — kept in sync.
+    # Uniqueness applies to non-empty IDs only: rooms are routinely created
+    # through POST /api/rooms/ before a Firestore room document exists, so
+    # multiple rows may legitimately carry the blank default. Mirrors the
+    # payments app's conditional unique constraint pattern.
+    firestore_id = models.CharField(max_length=128, blank=True, default='')
 
     host = models.ForeignKey(
         BondlyUser,
@@ -50,6 +54,13 @@ class Room(models.Model):
         db_table = 'rooms'
         verbose_name = 'Room'
         ordering = ['-started_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['firestore_id'],
+                condition=~models.Q(firestore_id=''),
+                name='uniq_nonempty_rooms_firestore_id',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.title} ({self.host})'

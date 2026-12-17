@@ -21,10 +21,17 @@ class BondlyUserSerializer(serializers.ModelSerializer):
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):
-    """Used for PUT /api/users/me/ — only mutable fields."""
+    """Used for PUT /api/users/me/.
+
+    Security policy: `role` is deliberately NOT a client-writable field.
+    Clients may initialize the non-privileged 'listener' role exactly once
+    (handled explicitly in apps.users.views.me); privileged 'speaker'
+    access is granted only by trusted staff through Django admin.
+    """
+
     class Meta:
         model = BondlyUser
-        fields = ['name', 'phone', 'role']
+        fields = ['name', 'phone']
 
 
 class DailyRewardLogSerializer(serializers.ModelSerializer):

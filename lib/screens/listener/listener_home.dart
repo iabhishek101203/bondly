@@ -6,6 +6,9 @@ import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
 import '../../models/room_model.dart';
 import '../../services/firestore_service.dart';
+import '../../models/wallet_model.dart';
+import '../../models/daily_reward.dart';
+import '../../services/api_service.dart';
 import '../../screens/add_tokens.dart';
 import '../listener/live_room_screen.dart';
 import '../listener/listener_connect_screen.dart';
@@ -24,6 +27,89 @@ class _ListenerHomeState extends State<ListenerHome> {
   int _selectedIndex = 0;
   String _selectedCategory = 'all';
   final FirestoreService _fs = FirestoreService();
+  late Future<WalletSnapshot> _walletFuture;
+
+  // Daily reward state — Django is authoritative for availability, streak
+  // and balances; nothing here writes to Firestore or optimistically credits.
+  DailyRewardStatus? _reward;
+  String? _rewardError;
+  bool _rewardLoading = true;
+  bool _claimingReward = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _walletFuture = ApiService.instance.getWallet();
+    _loadRewardStatus();
+  }
+
+  Future<void> _loadRewardStatus() async {
+    if (mounted) {
+      setState(() {
+        _rewardLoading = true;
+        _rewardError = null;
+      });
+    }
+    try {
+      final response = await ApiService.instance.getDailyRewardStatus();
+      final data = response['data'];
+      if (data is Map && mounted) {
+        setState(() => _reward = DailyRewardStatus.fromJson(
+              Map<String, dynamic>.from(data),
+            ));
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _rewardError = e.message);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _rewardError = 'Could not load today\'s reward.');
+      }
+    } finally {
+      if (mounted) setState(() => _rewardLoading = false);
+    }
+  }
+
+  Future<void> _claimReward() async {
+    if (_claimingReward) return;
+    setState(() => _claimingReward = true);
+    try {
+      final response = await ApiService.instance.claimDailyReward();
+      final data = response['data'];
+      final result = data is Map
+          ? DailyRewardClaimResult.fromJson(Map<String, dynamic>.from(data))
+          : const DailyRewardClaimResult(alreadyClaimed: true);
+      if (!mounted) return;
+      final message = (response['message'] as String?) ??
+          (result.alreadyClaimed
+              ? 'Today\'s reward is already claimed.'
+              : 'Reward claimed.');
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(message),
+        backgroundColor: result.alreadyClaimed ? Colors.orange : Colors.green,
+      ));
+      // Authoritative refresh: reward status AND wallet both come back from
+      // Django; no local token math anywhere.
+      await _loadRewardStatus();
+      if (mounted) {
+        setState(() => _walletFuture = ApiService.instance.getWallet());
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(e.message),
+        backgroundColor: Colors.redAccent,
+      ));
+      await _loadRewardStatus();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Could not claim the reward. Please try again.'),
+        backgroundColor: Colors.redAccent,
+      ));
+    } finally {
+      if (mounted) setState(() => _claimingReward = false);
+    }
+  }
 
   final List<Map<String, String>> _categories = [
     {'id': 'all',     'label': 'All',     'emoji': '✨'},
@@ -55,6 +141,7 @@ class _ListenerHomeState extends State<ListenerHome> {
       child: Column(
         children: [
           _buildTopBar(),
+          _buildRewardStrip(),
           _buildCategoryFilter(),
           Expanded(child: _buildLiveFeed()),
         ],
@@ -85,34 +172,194 @@ class _ListenerHomeState extends State<ListenerHome> {
               ],
             ),
           ),
-          // Token balance
-          GestureDetector(
-            onTap: () => Navigator.push(context,
-                MaterialPageRoute(builder: (_) => AddTokenScreen(
-                  currentBalance: widget.currentUser.tokens,
-                  userName: widget.currentUser.name,
-                ))),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                color: const Color(0xFFFFAB00).withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: const Color(0xFFFFAB00).withValues(alpha: 0.3)),
+          _buildWalletChip(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWalletChip() {
+    return FutureBuilder<WalletSnapshot>(
+      future: _walletFuture,
+      builder: (context, snapshot) {
+        final wallet = snapshot.data;
+        final active = wallet?.isActive == true;
+        return GestureDetector(
+          onTap: () async {
+            if (snapshot.hasError) {
+              setState(() => _walletFuture = ApiService.instance.getWallet());
+              return;
+            }
+            if (!active) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                content: Text('Wallet access is pending balance review.'),
+                backgroundColor: Colors.orange,
+              ));
+              return;
+            }
+            await Navigator.push(context, MaterialPageRoute(
+              builder: (_) => AddTokenScreen(
+                currentBalance: wallet!.tokenBalance ?? 0,
+                userName: widget.currentUser.name,
               ),
-              child: Row(
-                children: [
-                  const Text('🪙', style: TextStyle(fontSize: 14)),
-                  const SizedBox(width: 5),
-                  Text('${widget.currentUser.tokens}',
+            ));
+            if (mounted) {
+              setState(() => _walletFuture = ApiService.instance.getWallet());
+            }
+          },
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFAB00).withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: const Color(0xFFFFAB00).withValues(alpha: 0.3)),
+            ),
+            child: Row(
+              children: [
+                const Text('🪙', style: TextStyle(fontSize: 14)),
+                const SizedBox(width: 5),
+                if (snapshot.connectionState == ConnectionState.waiting)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else if (active)
+                  Text('${wallet?.tokenBalance ?? 0}',
                       style: const TextStyle(
-                          color: Color(0xFFFFAB00), fontWeight: FontWeight.bold, fontSize: 13)),
+                          color: Color(0xFFFFAB00), fontWeight: FontWeight.bold, fontSize: 13))
+                else
+                  Icon(
+                    snapshot.hasError ? Icons.refresh : Icons.lock_outline,
+                    color: const Color(0xFFFFAB00),
+                    size: 14,
+                  ),
+                if (active) ...[
                   const SizedBox(width: 4),
                   const Icon(Icons.add, color: Color(0xFFFFAB00), size: 14),
                 ],
-              ),
+              ],
             ),
           ),
-        ],
+        );
+      },
+    );
+  }
+
+  // ── Daily Reward ───────────────────────────────────────────────────
+
+  Widget _buildRewardStrip() {
+    final reward = _reward;
+    final claimed = reward?.alreadyClaimedToday == true;
+    final canClaim = reward?.canClaim == true;
+    final walletLocked =
+        !_rewardLoading && _rewardError == null && !claimed && !canClaim;
+
+    final subtitle = _rewardLoading
+        ? 'Checking today\'s reward…'
+        : _rewardError != null
+            ? 'Reward status unavailable. Tap to retry.'
+            : claimed
+                ? 'Claimed today — ${reward?.streak ?? 0} day streak 🔥'
+                : walletLocked
+                    ? 'Wallet is locked pending balance review.'
+                    : 'Claim +${reward?.todayRewardTokens ?? 0} tokens'
+                        '${(reward?.bonusTokens ?? 0) > 0 ? ' (includes bonus!)' : ''}';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFFAB00).withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: const Color(0xFFFFAB00).withValues(alpha: 0.25),
+          ),
+        ),
+        child: Row(
+          children: [
+            const Text('🎁', style: TextStyle(fontSize: 20)),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text('Daily Reward',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13)),
+                      const SizedBox(width: 8),
+                      Text('${reward?.streak ?? 0}🔥',
+                          style: const TextStyle(
+                              color: Color(0xFFFFAB00),
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12)),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(subtitle,
+                      style:
+                          const TextStyle(color: Colors.white54, fontSize: 11)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            _buildRewardAction(claimed, canClaim, walletLocked),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRewardAction(bool claimed, bool canClaim, bool walletLocked) {
+    if (_rewardLoading) {
+      return const SizedBox(
+        width: 16,
+        height: 16,
+        child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFFFFAB00)),
+      );
+    }
+    if (_rewardError != null) {
+      return _rewardPill('Retry', onTap: _loadRewardStatus);
+    }
+    if (claimed) {
+      return _rewardPill('Claimed', onTap: null, muted: true);
+    }
+    if (walletLocked) {
+      return _rewardPill('Locked', onTap: () {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Wallet is locked pending balance review.'),
+          backgroundColor: Colors.orange,
+        ));
+      }, muted: true);
+    }
+    return _rewardPill(
+      _claimingReward ? '…' : 'Claim',
+      onTap: canClaim && !_claimingReward ? _claimReward : null,
+    );
+  }
+
+  Widget _rewardPill(String label, {VoidCallback? onTap, bool muted = false}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: muted
+              ? Colors.white.withValues(alpha: 0.08)
+              : const Color(0xFFFFAB00),
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(label,
+            style: TextStyle(
+              color: muted ? Colors.white54 : Colors.black,
+              fontWeight: FontWeight.bold,
+              fontSize: 12,
+            )),
       ),
     );
   }

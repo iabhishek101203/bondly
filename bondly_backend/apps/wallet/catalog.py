@@ -1,0 +1,18 @@
+GIFT_CATALOG = {
+    'rose': {'name': 'Rose', 'emoji': '🌹', 'tokens': 10},
+    'heart': {'name': 'Heart', 'emoji': '❤️', 'tokens': 15},
+    'kiss': {'name': 'Kiss', 'emoji': '💋', 'tokens': 20},
+    'cake': {'name': 'Cake', 'emoji': '🎂', 'tokens': 25},
+    'bouquet': {'name': 'Bouquet', 'emoji': '💐', 'tokens': 30},
+    'chocolate': {'name': 'Chocolate', 'emoji': '🍫', 'tokens': 35},
+    'teddy': {'name': 'Teddy Bear', 'emoji': '🧸', 'tokens': 50},
+    'crown': {'name': 'Crown', 'emoji': '👑', 'tokens': 75},
+    'trophy': {'name': 'Trophy', 'emoji': '🏆', 'tokens': 100},
+    'guitar': {'name': 'Guitar', 'emoji': '🎸', 'tokens': 150},
+    'perfume': {'name': 'Perfume', 'emoji': '🧴', 'tokens': 200},
+    'watch': {'name': 'Watch', 'emoji': '⌚', 'tokens': 250},
+    'ring': {'name': 'Ring', 'emoji': '💍', 'tokens': 500},
+    'sportscar': {'name': 'Sports Car', 'emoji': '🏎️', 'tokens': 1000},
+    'rocket': {'name': 'Rocket', 'emoji': '🚀', 'tokens': 2000},
+    'island': {'name': 'Island', 'emoji': '🏝️', 'tokens': 5000},
+}

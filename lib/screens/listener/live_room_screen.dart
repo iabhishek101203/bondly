@@ -7,6 +7,8 @@ import '../../models/user_model.dart';
 import '../../models/room_model.dart';
 import '../../services/firestore_service.dart';
 import '../../services/chat_service.dart';
+import '../../models/wallet_model.dart';
+import '../../services/api_service.dart';
 import '../listener/gift_panel.dart';
 import '../listener/dumb_charades_screen.dart';
 
@@ -25,6 +27,7 @@ class _LiveRoomScreenState extends State<LiveRoomScreen> {
   final ChatService _chat = ChatService();
   final TextEditingController _msgController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  late Future<WalletSnapshot> _walletFuture;
 
   // Local list of gift animations
   final List<Map<String, dynamic>> _giftAnimations = [];
@@ -34,6 +37,7 @@ class _LiveRoomScreenState extends State<LiveRoomScreen> {
     super.initState();
     _fs.joinRoom(widget.room.id);
     _listenForGifts();
+    _walletFuture = ApiService.instance.getWallet();
   }
 
   @override
@@ -68,10 +72,13 @@ class _LiveRoomScreenState extends State<LiveRoomScreen> {
         currentUser: widget.currentUser,
         speakerUid: widget.room.speakerUid,
         roomId: widget.room.id,
-        onGiftSent: (gift) {
+        onGiftSent: (gift, animationPublished) {
+          setState(() => _walletFuture = ApiService.instance.getWallet());
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('${gift.emoji} ${gift.name} sent! -${gift.tokens} tokens'),
-            backgroundColor: Colors.green,
+            content: Text(animationPublished
+                ? '${gift.emoji} ${gift.name} sent! -${gift.tokens} tokens'
+                : '${gift.emoji} ${gift.name} sent; live animation is pending.'),
+            backgroundColor: animationPublished ? Colors.green : Colors.orange,
             behavior: SnackBarBehavior.floating,
           ));
         },
@@ -215,21 +222,36 @@ class _LiveRoomScreenState extends State<LiveRoomScreen> {
               ],
             ),
           ),
-          // Token balance pill
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.4),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
-              children: [
-                const Text('🪙', style: TextStyle(fontSize: 13)),
-                const SizedBox(width: 4),
-                Text('${widget.currentUser.tokens}',
-                    style: const TextStyle(color: Color(0xFFFFAB00), fontWeight: FontWeight.bold, fontSize: 12)),
-              ],
-            ),
+          FutureBuilder<WalletSnapshot>(
+            future: _walletFuture,
+            builder: (context, snapshot) {
+              final wallet = snapshot.data;
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Row(
+                  children: [
+                    const Text('🪙', style: TextStyle(fontSize: 13)),
+                    const SizedBox(width: 4),
+                    Text(
+                      snapshot.connectionState == ConnectionState.waiting
+                          ? '...'
+                          : wallet?.isActive == true
+                              ? '${wallet?.tokenBalance ?? 0}'
+                              : 'Locked',
+                      style: const TextStyle(
+                        color: Color(0xFFFFAB00),
+                        fontWeight: FontWeight.bold,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
         ],
       ),

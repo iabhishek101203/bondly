@@ -1,10 +1,10 @@
 // lib/screens/speaker/speaker_kyc_screen.dart
 
 import 'package:flutter/material.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import '../../utils/colors.dart';
 import '../../models/user_model.dart';
+import '../../models/kyc_status.dart';
+import '../../services/api_service.dart';
 
 class SpeakerKycScreen extends StatefulWidget {
   final UserModel currentUser;
@@ -27,6 +27,42 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
   int _currentStep = 0;
   bool _isSubmitting = false;
 
+  // Authoritative status fetched from Django (GET /api/kyc/status/).
+  // Null while loading or when the API failed — the form is shown then and
+  // submission itself hits the API, so nothing is treated as approved locally.
+  KycStatusSnapshot? _status;
+  String? _statusError;
+  bool _statusLoading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadStatus();
+  }
+
+  Future<void> _loadStatus() async {
+    if (mounted) {
+      setState(() {
+        _statusLoading = true;
+        _statusError = null;
+      });
+    }
+    try {
+      final response = await ApiService.instance.getKycStatus();
+      final data = response['data'];
+      if (data is Map && mounted) {
+        setState(() => _status =
+            KycStatusSnapshot.fromJson(Map<String, dynamic>.from(data)));
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _statusError = e.message);
+    } catch (_) {
+      if (mounted) setState(() => _statusError = 'Could not load verification status.');
+    } finally {
+      if (mounted) setState(() => _statusLoading = false);
+    }
+  }
+
   @override
   void dispose() {
     _aadharController.dispose();
@@ -43,28 +79,33 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
     if (!_formKey.currentState!.validate()) return;
     setState(() => _isSubmitting = true);
     try {
-      final uid = FirebaseAuth.instance.currentUser!.uid;
-      await FirebaseFirestore.instance.collection('kyc_requests').doc(uid).set({
-        'uid': uid,
-        'name': widget.currentUser.name,
-        'email': widget.currentUser.email,
-        'aadharLast4': _aadharController.text.trim().substring(
-          _aadharController.text.trim().length - 4),
-        'panNumber': _panController.text.trim().toUpperCase(),
-        'bankAccount': _bankAccountController.text.trim(),
-        'ifscCode': _ifscController.text.trim().toUpperCase(),
-        'bankName': _bankNameController.text.trim(),
-        'upiId': _upiController.text.trim(),
+      final bankAccount = _bankAccountController.text.trim();
+      final response = await ApiService.instance.submitKyc({
+        'aadhar_last4': _aadharController.text.trim().substring(
+          _aadharController.text.trim().length - 4,
+        ),
+        'pan_number': _panController.text.trim().toUpperCase(),
+        'bank_account_last4': bankAccount.substring(bankAccount.length - 4),
+        'ifsc_code': _ifscController.text.trim().toUpperCase(),
+        'bank_name': _bankNameController.text.trim(),
+        'upi_id': _upiController.text.trim(),
         'phone': _phoneController.text.trim(),
-        'status': 'pending',
-        'submittedAt': FieldValue.serverTimestamp(),
       });
-      // Update user kycStatus
-      await FirebaseFirestore.instance.collection('users').doc(uid).update({
-        'kycStatus': 'pending',
-      });
+      // The submit response carries the authoritative post-submit status
+      // (serializer includes `status`), so no extra status call is needed.
+      final data = response['data'];
+      if (data is Map && mounted) {
+        setState(() => _status =
+            KycStatusSnapshot.fromJson(Map<String, dynamic>.from(data)));
+      }
       if (!mounted) return;
       _showSuccess();
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Error: ${e.message}'),
+        backgroundColor: Colors.red,
+      ));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -128,13 +169,22 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // If already pending/approved show status
-    if (widget.currentUser.kycStatus == 'approved') {
+    // Loading / error → spinner or form respectively; never a status screen.
+    if (_statusLoading) {
+      return const Scaffold(
+        backgroundColor: Color(0xFF0F0F1A),
+        body: Center(child: CircularProgressIndicator(color: AppColors.primaryPink)),
+      );
+    }
+    final status = _status?.status;
+    if (status == 'approved') {
       return _buildStatusScreen('approved');
     }
-    if (widget.currentUser.kycStatus == 'pending') {
+    if (status == 'pending') {
       return _buildStatusScreen('pending');
     }
+    // 'none', 'rejected' (resubmission allowed by the backend) and any
+    // unknown/error state fall through to the submission form.
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F0F1A),
@@ -145,6 +195,22 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
             children: [
               _buildTopBar(),
               _buildStepIndicator(),
+              if (_statusError != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.cloud_off, color: Colors.orange, size: 16),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '$_statusError — showing the submission form.',
+                          style: const TextStyle(color: Colors.white54, fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Expanded(
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.all(24),

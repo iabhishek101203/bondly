@@ -2,13 +2,9 @@
 Withdrawals models.
 
 Security rules:
-  - A speaker can never withdraw more than their earningTokens balance in Firestore.
-  - Django records the withdrawal request.
-  - Admin processes payouts manually (or via an automated payout job).
-  - Token deduction from Firestore happens at REQUEST time via Flutter's
-    existing requestWithdrawal() call.  Django records are the admin-facing
-    audit trail for processing bank transfers.
-  - Atomic DB transactions prevent race conditions on the Django side.
+  - Django reserves earnings atomically when the request is accepted.
+  - A failed payout refunds the reserved earnings exactly once.
+  - Admin completion records withdrawn totals in the wallet ledger.
 
 States:
   PENDING    → just submitted
@@ -20,6 +16,7 @@ States:
 
 from django.db import models
 from apps.users.models import BondlyUser
+from apps.wallet.models import WalletOperation
 
 
 class Withdrawal(models.Model):
@@ -55,6 +52,10 @@ class Withdrawal(models.Model):
 
     # Firestore withdrawal doc ID for cross-reference
     firestore_withdrawal_id = models.CharField(max_length=128, blank=True, default='')
+    idempotency_key = models.CharField(max_length=160)
+    wallet_operation = models.OneToOneField(
+        WalletOperation, on_delete=models.PROTECT, related_name='withdrawal'
+    )
 
     requested_at  = models.DateTimeField(auto_now_add=True)
     processed_at  = models.DateTimeField(null=True, blank=True)
@@ -64,6 +65,12 @@ class Withdrawal(models.Model):
         db_table   = 'withdrawals'
         verbose_name = 'Withdrawal'
         ordering   = ['-requested_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user', 'idempotency_key'],
+                name='uniq_withdrawal_user_idempotency',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.user} | ₹{self.inr_amount} | {self.status}'

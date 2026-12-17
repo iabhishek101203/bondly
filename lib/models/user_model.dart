@@ -89,9 +89,7 @@ class UserModel {
   Map<String, dynamic> toMap() => {
     'name': name, 'email': email, 'phone': phone,
     'role': role, 'gender': gender, 'preference': preference,
-    'kycStatus': kycStatus, 'tokens': tokens,
-    'earningTokens': earningTokens, 'totalWithdrawn': totalWithdrawn,
-    'streak': streak, 'interests': interests, 'isOnline': isOnline,
+    'interests': interests, 'isOnline': isOnline,
     'isLive': isLive, 'isFavoriteSpeaker': isFavoriteSpeaker,
     'rating': rating, 'totalCalls': totalCalls, 'totalMinutes': totalMinutes,
     'favoriteUids': favoriteUids, 'followers': followers,

@@ -6,5 +6,6 @@ urlpatterns = [
     path('me/',                     views.me,                  name='user-me'),
     path('<str:firebase_uid>/',     views.user_detail,         name='user-detail'),
     # Daily Rewards
-    path('rewards/daily/claim/',    views.claim_daily_reward,  name='daily-reward-claim'),
+    path('rewards/daily/status/',   views.reward_status,      name='daily-reward-status'),
+    path('rewards/daily/claim/',    views.claim_daily_reward, name='daily-reward-claim'),
 ]

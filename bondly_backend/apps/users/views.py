@@ -11,8 +11,6 @@ POST /api/calls/agora-token/     → generate Agora RTC token (in calls app)
 """
 
 import logging
-from datetime import date
-
 from django.db import transaction, IntegrityError
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -21,6 +19,9 @@ from rest_framework.response import Response
 
 from .models import BondlyUser, DailyRewardLog
 from .serializers import BondlyUserSerializer, UserUpdateSerializer
+from apps.wallet.services import (
+    WalletNotActive, WalletService, daily_reward_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +46,42 @@ def me(request):
         serializer = BondlyUserSerializer(user)
         return _success(data=serializer.data)
 
-    # PUT
+    # PUT — trusted role policy:
+    #   * A client may initialize its role exactly once, and only as the
+    #     non-privileged 'listener' role (the legitimate registration flow).
+    #   * The privileged 'speaker' role is never client-assignable; it is
+    #     granted exclusively by trusted staff via Django admin.
+    #   * After initialization, any role-changing request is rejected; an
+    #     idempotent resend of the user's current role is ignored.
+    requested_role = request.data.get('role')
+    if requested_role is not None:
+        requested_role = str(requested_role).strip().lower()
+        if requested_role not in BondlyUser.Role.values:
+            return _error('Invalid role.', status_code=status.HTTP_400_BAD_REQUEST)
+        if user.role_initialized and requested_role != user.role:
+            return _error(
+                'Account role cannot be changed after initial setup.',
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
+        if user.role_initialized and requested_role == user.role:
+            requested_role = None  # harmless resend of the established role
+        elif requested_role == BondlyUser.Role.SPEAKER:
+            logger.warning(
+                'Rejected client speaker-role self-assignment: user=%s',
+                user.firebase_uid,
+            )
+            return _error(
+                'Speaker access requires administrator approval.',
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
     serializer = UserUpdateSerializer(user, data=request.data, partial=True)
     if serializer.is_valid():
+        if requested_role:
+            user.role = requested_role
+            user.role_initialized = True
+            user.save(update_fields=['role', 'role_initialized', 'updated_at'])
+            logger.info('Role initialized: user=%s role=%s',
+                        user.firebase_uid, user.role)
         serializer.save()
         return _success(
             data=BondlyUserSerializer(user).data,
@@ -70,99 +104,68 @@ def user_detail(request, firebase_uid: str):
     return _success(data=serializer.data)
 
 
+# ── GET /api/users/rewards/daily/status/ ─────────────────────────────
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def reward_status(request):
+    """
+    Read-only daily reward summary: claim availability, current/projected
+    streak, today's reward (incl. third-day bonus) and the wallet snapshot.
+    Performs no crediting and never mutates reward logs or the wallet.
+    """
+    user: BondlyUser = request.user
+    data = daily_reward_status(user=user)
+    wallet = WalletService.get_wallet(user)
+    data['wallet'] = {
+        'status': wallet.status,
+        'token_balance': wallet.token_balance if wallet.status == wallet.Status.ACTIVE else None,
+    }
+    return _success(
+        data=data,
+        message="Today's reward is available." if data['available'] else
+                "Today's reward has already been claimed.",
+    )
+
+
 # ── POST /api/users/rewards/daily/claim/ ──────────────────────────────
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def claim_daily_reward(request):
     """
-    Server-side daily reward claim with duplicate prevention.
-
-    Business rules (mirroring Firestore logic):
-    - 1 claim per calendar day (Asia/Kolkata timezone)
-    - Base: 10 tokens
-    - Streak bonus: +25 tokens every 3rd day
-    - streak = consecutive days; resets to 1 if gap > 1 day
-
-    Returns:
-      tokens_awarded  : int
-      streak          : int  (current streak after this claim)
-      already_claimed : bool
-      message         : str
-
-    Note: The actual Firestore token increment is done by Flutter after
-    receiving success from this endpoint, to keep Firestore as the
-    real-time source of truth for token balances.
+    Atomically record and credit one daily reward in the server wallet.
     """
     user: BondlyUser = request.user
-    today = date.today()  # TIME_ZONE=Asia/Kolkata applied via USE_TZ
-
-    # ── Check if already claimed today ───────────────────────────────
-    existing = DailyRewardLog.objects.filter(user=user, reward_date=today).first()
-    if existing:
-        return _success(
-            data={
-                'already_claimed': True,
-                'tokens_awarded': existing.tokens_awarded,
-                'streak': existing.streak_day,
-            },
-            message='Daily reward already claimed today.',
-            status_code=status.HTTP_200_OK,
-        )
-
-    # ── Calculate streak ──────────────────────────────────────────────
-    from datetime import timedelta
-    yesterday = today - timedelta(days=1)
-    prev_log = DailyRewardLog.objects.filter(user=user).order_by('-reward_date').first()
-
-    if prev_log and prev_log.reward_date == yesterday:
-        new_streak = prev_log.streak_day + 1
-    else:
-        new_streak = 1
-
-    # ── Calculate tokens ──────────────────────────────────────────────
-    base_tokens = 10
-    bonus_tokens = 25 if new_streak % 3 == 0 else 0
-    total_tokens = base_tokens + bonus_tokens
-
-    # ── Atomically write to DB ────────────────────────────────────────
     try:
-        with transaction.atomic():
-            DailyRewardLog.objects.create(
-                user=user,
-                reward_date=today,
-                tokens_awarded=total_tokens,
-                streak_day=new_streak,
-            )
+        reward, operation, already_claimed = WalletService.claim_daily_reward(user=user)
     except IntegrityError:
-        # Race condition: another request already created the log
-        existing = DailyRewardLog.objects.get(user=user, reward_date=today)
-        return _success(
-            data={
-                'already_claimed': True,
-                'tokens_awarded': existing.tokens_awarded,
-                'streak': existing.streak_day,
-            },
-            message='Daily reward already claimed today.',
-        )
+        from django.utils import timezone
+        reward = DailyRewardLog.objects.get(user=user, reward_date=timezone.localdate())
+        operation = None
+        already_claimed = True
+    except WalletNotActive as exc:
+        return _error(str(exc), status_code=status.HTTP_409_CONFLICT)
 
-    logger.info(
-        'Daily reward claimed: user=%s streak=%d tokens=%d',
-        user.firebase_uid, new_streak, total_tokens
-    )
+    tokens = reward.tokens_awarded
+    streak = reward.streak_day
+    logger.info('Daily reward: user=%s streak=%d tokens=%d duplicate=%s',
+                user.firebase_uid, streak, tokens, already_claimed)
 
-    message = f'🎉 +{total_tokens} tokens!'
-    if bonus_tokens:
-        message += f' Streak bonus +{bonus_tokens} for day {new_streak}!'
+    wallet = WalletService.get_wallet(user)
 
     return _success(
         data={
-            'already_claimed': False,
-            'tokens_awarded': total_tokens,
-            'streak': new_streak,
-            'base_tokens': base_tokens,
-            'bonus_tokens': bonus_tokens,
+            'already_claimed': already_claimed,
+            'tokens_awarded': tokens,
+            'streak': streak,
+            'base_tokens': min(tokens, 10),
+            'bonus_tokens': max(tokens - 10, 0),
+            'wallet': {
+                'status': wallet.status,
+                'token_balance': wallet.token_balance if wallet.status == wallet.Status.ACTIVE else None,
+            },
         },
-        message=message,
+        message='Daily reward already claimed today.' if already_claimed else f'+{tokens} tokens.',
         status_code=status.HTTP_200_OK,
     )
