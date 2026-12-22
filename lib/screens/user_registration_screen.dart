@@ -75,15 +75,21 @@ class _UserRegistrationScreenState extends State<UserRegistrationScreen> {
       await _firestore.createOrUpdateUser(
         name: _nameController.text.trim(),
         email: _emailController.text.trim(),
-        role: widget.role,
         gender: _selectedGender,
         preference: _selectedPreference,
       );
       try {
         await ApiService.instance.initializeWallet();
-        await ApiService.instance.updateMe({'role': widget.role});
+        await ApiService.instance.updateMe({
+          'role': 'listener',
+          'name': _nameController.text.trim(),
+        });
+        if (widget.role == 'speaker') {
+          await ApiService.instance.requestSpeakerAccess();
+          _showSnack('Account created! Speaker access request submitted for review.');
+        }
       } on ApiException catch (e) {
-        _showSnack('Account created, but wallet setup is pending: ${e.message}', isError: true);
+        _showSnack('Account created, but backend setup is pending: ${e.message}', isError: true);
       }
       if (!mounted) return;
       Navigator.pushReplacement(

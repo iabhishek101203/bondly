@@ -36,6 +36,7 @@ class KycRequest(models.Model):
     phone        = models.CharField(max_length=20, blank=True, default='')
 
     # Bank — store masked
+    account_holder_name = models.CharField(max_length=120, blank=True, default='')
     bank_name        = models.CharField(max_length=100, blank=True, default='')
     bank_account_last4 = models.CharField(max_length=4,  blank=True, default='')
     ifsc_code        = models.CharField(max_length=11,  blank=True, default='')

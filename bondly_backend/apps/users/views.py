@@ -18,7 +18,11 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from .models import BondlyUser, DailyRewardLog
-from .serializers import BondlyUserSerializer, UserUpdateSerializer
+from .serializers import (
+    BondlyUserSerializer,
+    PublicBondlyUserSerializer,
+    UserUpdateSerializer,
+)
 from apps.wallet.services import (
     WalletNotActive, WalletService, daily_reward_status,
 )
@@ -53,41 +57,81 @@ def me(request):
     #     granted exclusively by trusted staff via Django admin.
     #   * After initialization, any role-changing request is rejected; an
     #     idempotent resend of the user's current role is ignored.
-    requested_role = request.data.get('role')
-    if requested_role is not None:
-        requested_role = str(requested_role).strip().lower()
-        if requested_role not in BondlyUser.Role.values:
-            return _error('Invalid role.', status_code=status.HTTP_400_BAD_REQUEST)
-        if user.role_initialized and requested_role != user.role:
-            return _error(
-                'Account role cannot be changed after initial setup.',
-                status_code=status.HTTP_403_FORBIDDEN,
+    with transaction.atomic():
+        user = BondlyUser.objects.select_for_update().get(pk=user.pk)
+        requested_role = request.data.get('role')
+        if requested_role is not None:
+            requested_role = str(requested_role).strip().lower()
+            if requested_role not in BondlyUser.Role.values:
+                return _error('Invalid role.', status_code=status.HTTP_400_BAD_REQUEST)
+            if user.role_initialized and requested_role != user.role:
+                return _error(
+                    'Account role cannot be changed after initial setup.',
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+            if user.role_initialized and requested_role == user.role:
+                requested_role = None  # harmless resend of the established role
+            elif requested_role == BondlyUser.Role.SPEAKER:
+                logger.warning(
+                    'Rejected client speaker-role self-assignment: user=%s',
+                    user.firebase_uid,
+                )
+                return _error(
+                    'Speaker access requires administrator approval.',
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+        serializer = UserUpdateSerializer(user, data=request.data, partial=True)
+        if serializer.is_valid():
+            if requested_role:
+                user.role = requested_role
+                user.role_initialized = True
+                user.save(update_fields=['role', 'role_initialized', 'updated_at'])
+                logger.info('Role initialized: user=%s role=%s',
+                            user.firebase_uid, user.role)
+            serializer.save()
+            return _success(
+                data=BondlyUserSerializer(user).data,
+                message='Profile updated.'
             )
-        if user.role_initialized and requested_role == user.role:
-            requested_role = None  # harmless resend of the established role
-        elif requested_role == BondlyUser.Role.SPEAKER:
-            logger.warning(
-                'Rejected client speaker-role self-assignment: user=%s',
-                user.firebase_uid,
+        return _error('Invalid data.', errors=serializer.errors)
+
+
+# ── POST /api/users/me/speaker-request/ ───────────────────────────────
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def request_speaker_access(request):
+    """Submit a speaker onboarding request for staff review.
+
+    Never grants the speaker role directly; ensures the account is initialized
+    as a listener and marks speaker_application_status='pending' so staff can
+    review and approve via Django admin.
+    """
+    with transaction.atomic():
+        user = BondlyUser.objects.select_for_update().get(pk=request.user.pk)
+        if user.is_speaker:
+            return _success(
+                data=BondlyUserSerializer(user).data,
+                message='Speaker access is already active.',
             )
-            return _error(
-                'Speaker access requires administrator approval.',
-                status_code=status.HTTP_403_FORBIDDEN,
+        if user.speaker_application_status == BondlyUser.SpeakerApplicationStatus.PENDING:
+            return _success(
+                data=BondlyUserSerializer(user).data,
+                message='Speaker access request is already pending review.',
             )
-    serializer = UserUpdateSerializer(user, data=request.data, partial=True)
-    if serializer.is_valid():
-        if requested_role:
-            user.role = requested_role
+        update_fields = ['speaker_application_status', 'updated_at']
+        if not user.role_initialized:
+            user.role = BondlyUser.Role.LISTENER
             user.role_initialized = True
-            user.save(update_fields=['role', 'role_initialized', 'updated_at'])
-            logger.info('Role initialized: user=%s role=%s',
-                        user.firebase_uid, user.role)
-        serializer.save()
+            update_fields.extend(['role', 'role_initialized'])
+        user.speaker_application_status = BondlyUser.SpeakerApplicationStatus.PENDING
+        user.save(update_fields=update_fields)
+        logger.info('Speaker access requested: user=%s', user.firebase_uid)
         return _success(
             data=BondlyUserSerializer(user).data,
-            message='Profile updated.'
+            message='Speaker access request submitted for review.',
+            status_code=status.HTTP_201_CREATED,
         )
-    return _error('Invalid data.', errors=serializer.errors)
 
 
 # ── GET /api/users/<uid>/ ─────────────────────────────────────────────
@@ -100,7 +144,7 @@ def user_detail(request, firebase_uid: str):
         user = BondlyUser.objects.get(firebase_uid=firebase_uid)
     except BondlyUser.DoesNotExist:
         return _error('User not found.', status_code=status.HTTP_404_NOT_FOUND)
-    serializer = BondlyUserSerializer(user)
+    serializer = PublicBondlyUserSerializer(user)
     return _success(data=serializer.data)
 
 

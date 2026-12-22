@@ -1,23 +1,40 @@
 """
 Bondly Django Backend — Settings
-Supports SQLite (dev) and PostgreSQL (prod) via DATABASE_URL.
+Supports SQLite (dev/test) and PostgreSQL/Neon (prod) via DATABASE_URL.
 Firebase Admin SDK configured via .env (credentials path or individual vars).
 """
 
 import os
+import sys
 from pathlib import Path
+from urllib.parse import parse_qsl, unquote, urlsplit
+
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
 # ── Load .env ─────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
 
+_RUNNING_TESTS = len(sys.argv) > 1 and sys.argv[1] == 'test'
+
 # ── Security ──────────────────────────────────────────────────────────
-SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-change-me-in-production')
+_DEFAULT_INSECURE_KEY = 'django-insecure-change-me-in-production'
+SECRET_KEY = os.environ.get('SECRET_KEY', _DEFAULT_INSECURE_KEY)
 DEBUG = os.environ.get('DEBUG', 'True').lower() in ('true', '1', 'yes')
 
 _raw_hosts = os.environ.get('ALLOWED_HOSTS', 'localhost,127.0.0.1')
 ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(',') if h.strip()]
+
+if not DEBUG and not _RUNNING_TESTS:
+    if SECRET_KEY == _DEFAULT_INSECURE_KEY or len(SECRET_KEY) < 32:
+        raise ImproperlyConfigured(
+            'SECRET_KEY must be set to a strong >=32 char secret when DEBUG=False.'
+        )
+    if not ALLOWED_HOSTS:
+        raise ImproperlyConfigured(
+            'ALLOWED_HOSTS must contain at least one host when DEBUG=False.'
+        )
 
 # ── Installed Apps ─────────────────────────────────────────────────────
 INSTALLED_APPS = [
@@ -73,30 +90,53 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'bondly_backend.wsgi.application'
 
+
 # ── Database ──────────────────────────────────────────────────────────
-# Use DATABASE_URL env var if set (PostgreSQL for production).
-# Falls back to SQLite for local development.
-DATABASE_URL = os.environ.get('DATABASE_URL', '')
+def parse_database_url(database_url: str) -> dict:
+    """Parse a postgres:// / postgresql:// URL (including Neon pooled URLs).
+
+    Handles percent-encoded credentials, explicit ports, and query parameters
+    (without leaking ?sslmode=require into NAME), and enforces TLS sslmode.
+    """
+    parsed = urlsplit(database_url.strip())
+    if parsed.scheme not in ('postgres', 'postgresql'):
+        raise ValueError(f'Unsupported database scheme: {parsed.scheme}')
+    db_name = unquote(parsed.path.lstrip('/'))
+    if not parsed.hostname or not db_name:
+        raise ValueError('DATABASE_URL must include both hostname and database name.')
+
+    query_params = dict(parse_qsl(parsed.query, keep_blank_values=False))
+    sslmode = query_params.pop('sslmode', None) or 'require'
+    options = {'sslmode': sslmode}
+    if 'connect_timeout' in query_params:
+        options['connect_timeout'] = int(query_params.pop('connect_timeout'))
+
+    return {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': db_name,
+        'USER': unquote(parsed.username or ''),
+        'PASSWORD': unquote(parsed.password or ''),
+        'HOST': parsed.hostname,
+        'PORT': str(parsed.port or 5432),
+        'CONN_MAX_AGE': int(os.environ.get('DB_CONN_MAX_AGE', '60')),
+        'CONN_HEALTH_CHECKS': True,
+        'OPTIONS': options,
+    }
+
+
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
+_REQUIRE_POSTGRES = bool(
+    os.environ.get('RENDER')
+    or os.environ.get('REQUIRE_POSTGRES', '').lower() in ('true', '1', 'yes')
+)
+
+if _REQUIRE_POSTGRES and not _RUNNING_TESTS and not DATABASE_URL.startswith('postgres'):
+    raise ImproperlyConfigured(
+        'A PostgreSQL DATABASE_URL is required in deployed environments (SQLite fallback is disabled).'
+    )
 
 if DATABASE_URL and DATABASE_URL.startswith('postgres'):
-    import re
-    match = re.match(
-        r'postgres(?:ql)?://(?P<user>[^:]+):(?P<password>[^@]+)@(?P<host>[^:/]+):?(?P<port>\d*)/(?P<name>.+)',
-        DATABASE_URL
-    )
-    if match:
-        DATABASES = {
-            'default': {
-                'ENGINE': 'django.db.backends.postgresql',
-                'NAME': match.group('name'),
-                'USER': match.group('user'),
-                'PASSWORD': match.group('password'),
-                'HOST': match.group('host'),
-                'PORT': match.group('port') or '5432',
-            }
-        }
-    else:
-        raise ValueError(f'Invalid DATABASE_URL format: {DATABASE_URL}')
+    DATABASES = {'default': parse_database_url(DATABASE_URL)}
 else:
     DATABASES = {
         'default': {
@@ -125,8 +165,8 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 # Django 5.1+ removed STATICFILES_STORAGE; storages are configured via the
 # STORAGES mapping. WhiteNoise keeps compressed, hashed manifest serving.
 STORAGES = {
-    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
-    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage"},
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage'},
 }
 
 MEDIA_URL = '/media/'
@@ -152,11 +192,10 @@ REST_FRAMEWORK = {
 # ── CORS ──────────────────────────────────────────────────────────────
 _cors_origins = os.environ.get(
     'CORS_ALLOWED_ORIGINS',
-    'http://localhost:3000,http://localhost:5000,http://localhost:8080'
+    'http://localhost:3000,http://localhost:5000,http://localhost:8080',
 )
 CORS_ALLOWED_ORIGINS = [o.strip() for o in _cors_origins.split(',') if o.strip()]
 
-# In development allow all; tighten in production
 if DEBUG:
     CORS_ALLOW_ALL_ORIGINS = True
 else:
@@ -174,16 +213,31 @@ CORS_ALLOW_HEADERS = [
     'x-requested-with',
 ]
 
-# ── CSRF ──────────────────────────────────────────────────────────────
-# API endpoints use Firebase token auth; CSRF not needed for API views.
-# Admin panel still uses CSRF (session-based).
-CSRF_TRUSTED_ORIGINS = [
-    f'http://{h}' for h in ALLOWED_HOSTS if h not in ('localhost', '127.0.0.1')
-] + ['http://localhost:8000', 'http://127.0.0.1:8000']
+# ── CSRF & HTTPS Production Posture ───────────────────────────────────
+_raw_csrf_origins = os.environ.get('CSRF_TRUSTED_ORIGINS', '')
+if _raw_csrf_origins.strip():
+    CSRF_TRUSTED_ORIGINS = [o.strip() for o in _raw_csrf_origins.split(',') if o.strip()]
+else:
+    CSRF_TRUSTED_ORIGINS = [
+        f'https://{h}' for h in ALLOWED_HOSTS if h not in ('localhost', '127.0.0.1')
+    ]
+    if DEBUG:
+        CSRF_TRUSTED_ORIGINS += [
+            'http://localhost:8000',
+            'http://127.0.0.1:8000',
+        ]
+
+if not DEBUG:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    SECURE_SSL_REDIRECT = os.environ.get('SECURE_SSL_REDIRECT', 'True').lower() in ('true', '1', 'yes')
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(os.environ.get('SECURE_HSTS_SECONDS', '300'))
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_REFERRER_POLICY = 'same-origin'
+    SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # ── Firebase Admin SDK ────────────────────────────────────────────────
-# Initialised lazily in apps.users.authentication — not here —
-# so settings load even if firebase-admin is not installed yet.
 FIREBASE_CREDENTIALS_PATH = os.environ.get('FIREBASE_CREDENTIALS_PATH', '')
 FIREBASE_PROJECT_ID = os.environ.get('FIREBASE_PROJECT_ID', 'bondly-app-dev-2026-677e5')
 FIREBASE_PRIVATE_KEY_ID = os.environ.get('FIREBASE_PRIVATE_KEY_ID', '')
@@ -195,6 +249,15 @@ FIREBASE_CLIENT_CERT_URL = os.environ.get('FIREBASE_CLIENT_CERT_URL', '')
 # ── Agora ─────────────────────────────────────────────────────────────
 AGORA_APP_ID = os.environ.get('AGORA_APP_ID', '')
 AGORA_APP_CERTIFICATE = os.environ.get('AGORA_APP_CERTIFICATE', '')
+# Agora Notifications customer key/secret. The secret verifies raw
+# HMAC/SHA1 and HMAC/SHA256 callback signatures.
+AGORA_CUSTOMER_KEY = os.environ.get('AGORA_CUSTOMER_KEY', '')
+AGORA_CUSTOMER_SECRET = os.environ.get('AGORA_CUSTOMER_SECRET', '')
+
+# Call billing is disabled by default until product pricing is formally approved.
+CALL_BILLING_ENABLED = os.environ.get('CALL_BILLING_ENABLED', 'False').lower() in ('true', '1', 'yes')
+CALL_AUDIO_TOKENS_PER_MIN = int(os.environ.get('CALL_AUDIO_TOKENS_PER_MIN', '10'))
+CALL_VIDEO_TOKENS_PER_MIN = int(os.environ.get('CALL_VIDEO_TOKENS_PER_MIN', '20'))
 
 # ── Razorpay ──────────────────────────────────────────────────────────
 RAZORPAY_KEY_ID = os.environ.get('RAZORPAY_KEY_ID', '')
@@ -202,7 +265,6 @@ RAZORPAY_KEY_SECRET = os.environ.get('RAZORPAY_KEY_SECRET', '')
 RAZORPAY_WEBHOOK_SECRET = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '')
 
 # New-account signup bonus is opt-in and gated by Firebase account creation time.
-# Legacy wallets remain locked until their opening balances are reviewed.
 WALLET_SIGNUP_BONUS_FROM = os.environ.get('WALLET_SIGNUP_BONUS_FROM', '')
 WALLET_SIGNUP_BONUS_TOKENS = int(os.environ.get('WALLET_SIGNUP_BONUS_TOKENS', '50'))
 
@@ -210,20 +272,22 @@ WALLET_SIGNUP_BONUS_TOKENS = int(os.environ.get('WALLET_SIGNUP_BONUS_TOKENS', '5
 PERSONA_API_KEY = os.environ.get('PERSONA_API_KEY', '')
 PERSONA_TEMPLATE_ID = os.environ.get('PERSONA_TEMPLATE_ID', '')
 
-# ── Logging ──────────────────────────────────────────────────────────
+# ── Logging ───────────────────────────────────────────────────────────
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'DEBUG' if DEBUG else 'INFO').upper()
+
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
     'formatters': {
-        'verbose': {
-            'format': '[{levelname}] {asctime} {module}: {message}',
+        'structured': {
+            'format': 'level={levelname} time={asctime} module={module} msg="{message}"',
             'style': '{',
         },
     },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
+            'formatter': 'structured',
         },
     },
     'root': {
@@ -238,7 +302,7 @@ LOGGING = {
         },
         'apps': {
             'handlers': ['console'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
+            'level': LOG_LEVEL,
             'propagate': False,
         },
     },

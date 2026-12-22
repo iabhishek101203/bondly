@@ -1,6 +1,7 @@
 """Tests for KYC app: submission, status, duplicate prevention."""
 
 import json
+from unittest.mock import MagicMock
 from django.test import TestCase
 from django.utils import timezone as django_timezone
 from rest_framework.test import APIClient
@@ -25,6 +26,7 @@ KYC_PAYLOAD = {
     'aadhar_last4': '1234',
     'pan_number': 'ABCDE1234F',
     'phone': '9876543210',
+    'account_holder_name': 'Speaker Kumar',
     'bank_name': 'HDFC',
     'bank_account_last4': '5678',
     'ifsc_code': 'HDFC0001234',
@@ -93,17 +95,19 @@ class KycBankDetailValidationTest(TestCase):
         response = self._submit({'pan_number': 'ABCDE1234F'})
         self.assertEqual(response.status_code, 400)
         errors = response.json()['errors']
-        for field in ['aadhar_last4', 'phone', 'bank_name',
+        for field in ['aadhar_last4', 'phone', 'account_holder_name', 'bank_name',
                       'bank_account_last4', 'ifsc_code']:
             self.assertIn(field, errors)
 
     def test_blank_and_whitespace_only_values_rejected(self):
         payload = {**KYC_PAYLOAD}
+        payload['account_holder_name'] = '   '
         payload['bank_name'] = '    '
         payload['ifsc_code'] = ''
         response = self._submit(payload)
         self.assertEqual(response.status_code, 400)
         errors = response.json()['errors']
+        self.assertIn('account_holder_name', errors)
         self.assertIn('bank_name', errors)
         self.assertIn('ifsc_code', errors)
         self.assertFalse(KycRequest.objects.filter(user=self.user).exists())
@@ -112,7 +116,10 @@ class KycBankDetailValidationTest(TestCase):
         malformed = [
             ({**KYC_PAYLOAD, 'aadhar_last4': '12'}),
             ({**KYC_PAYLOAD, 'pan_number': '12345'}),
+            ({**KYC_PAYLOAD, 'account_holder_name': '12345'}),
             ({**KYC_PAYLOAD, 'bank_account_last4': '12ab'}),
+            ({**KYC_PAYLOAD, 'bank_account_number': '12345'}),
+            ({**KYC_PAYLOAD, 'bank_account_number': '123456789012', 'bank_account_last4': '9999'}),
             ({**KYC_PAYLOAD, 'ifsc_code': 'HDFCXXXXXXX'}),
             ({**KYC_PAYLOAD, 'phone': '12'}),
             ({**KYC_PAYLOAD, 'upi_id': 'not-an-upi-id'}),
@@ -121,6 +128,17 @@ class KycBankDetailValidationTest(TestCase):
             response = self._submit(payload)
             self.assertEqual(response.status_code, 400,
                              msg=f'expected 400 for {payload}')
+
+    def test_full_account_number_validated_and_masked_in_response(self):
+        payload = {**KYC_PAYLOAD}
+        payload.pop('bank_account_last4')
+        payload['bank_account_number'] = '123456789012'
+        response = self._submit(payload)
+        self.assertEqual(response.status_code, 201)
+        body = response.json()['data']
+        self.assertEqual(body['bank_account_last4'], '9012')
+        self.assertNotIn('bank_account_number', body)
+        self.assertNotIn('123456789012', json.dumps(body))
 
     def test_valid_submission_normalizes_and_stores_masked_data(self):
         payload = {**KYC_PAYLOAD}
@@ -179,6 +197,27 @@ class KycApprovalBankGuardTest(TestCase):
         self.assertEqual(blank_bank.status, KycRequest.Status.PENDING)
         self.user.refresh_from_db()
         self.assertEqual(self.user.kyc_status, 'none')
+
+    def test_save_model_blocks_approval_without_account_holder_or_valid_ifsc(self):
+        from django.core.exceptions import ValidationError
+
+        missing_holder = KycRequest.objects.create(
+            user=self.user,
+            status=KycRequest.Status.PENDING,
+            pan_number='ABCDE1234F',
+            account_holder_name='   ',
+            bank_name='HDFC',
+            bank_account_last4='5678',
+            ifsc_code='INVALIDIFSC',
+        )
+        missing_holder.status = KycRequest.Status.APPROVED
+        request = MagicMock()
+        request.user.username = 'reviewer'
+        form = MagicMock()
+        form.changed_data = ['status']
+
+        with self.assertRaises(ValidationError):
+            self._admin().save_model(request, missing_holder, form, True)
 
 
 class KycStatusTest(TestCase):

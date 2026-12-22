@@ -264,7 +264,7 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
         : _walletError != null
             ? 'Wallet unavailable'
             : walletActive
-                ? '₹${((earnings ?? 0) * (_wallet?.currencyPerToken ?? 0.5)).toStringAsFixed(0)}'
+                ? _wallet!.formatInr(earnings ?? 0)
                 : 'Pending review';
     return Container(
       padding: const EdgeInsets.all(20),
@@ -477,9 +477,7 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
     return GestureDetector(
       onTap: () {
         if (user.isLive) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('You are already live!'), backgroundColor: Colors.orange),
-          );
+          _endLiveSession(user);
           return;
         }
         Navigator.push(context, MaterialPageRoute(
@@ -512,6 +510,46 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
         ),
       ),
     );
+  }
+
+  Future<void> _endLiveSession(UserModel user) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      if (user.currentRoomId != null && user.currentRoomId!.isNotEmpty) {
+        await _fs.endRoom(user.currentRoomId!);
+      }
+      final liveRoomsResp = await ApiService.instance.getLiveRooms();
+      final rooms = liveRoomsResp['data'] as List<dynamic>? ?? const [];
+      for (final item in rooms) {
+        if (item is Map && item['host_uid'] == user.uid) {
+          final id = (item['id'] as num?)?.toInt();
+          if (id != null) {
+            await ApiService.instance.endRoom(id);
+          }
+        }
+      }
+      await _loadWallet();
+      if (!mounted) return;
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Live session ended.'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(content: Text(e.message), backgroundColor: Colors.redAccent),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('Could not end live session: $e'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+    }
   }
 
   void _onWithdrawTap(UserModel user) {
@@ -578,7 +616,7 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
                     style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 8),
                 Text(
-                  'Available: ${_wallet?.earningBalance ?? 0} tokens = ₹${((_wallet?.earningBalance ?? 0) * (_wallet?.currencyPerToken ?? 0.5)).toStringAsFixed(0)}',
+                  'Available: ${_wallet?.earningBalance ?? 0} tokens = ${_wallet?.formatInr(_wallet?.earningBalance ?? 0) ?? '₹0.00'}',
                   style: const TextStyle(color: Colors.white54, fontSize: 13),
                 ),
                 const SizedBox(height: 20),
@@ -601,8 +639,9 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                const Text('Minimum withdrawal: 1000 tokens (₹500)',
-                    style: TextStyle(color: Colors.white38, fontSize: 11)),
+                Text(
+                    'Minimum withdrawal: ${_wallet?.minimumWithdrawalTokens ?? WalletSnapshot.defaultMinimumWithdrawalTokens} tokens (${_wallet?.minimumWithdrawalInrLabel ?? '₹500.00'})',
+                    style: const TextStyle(color: Colors.white38, fontSize: 11)),
                 if (errorMessage != null) ...[
                   const SizedBox(height: 8),
                   Text(errorMessage!, style: const TextStyle(color: Colors.redAccent)),
@@ -615,10 +654,12 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
                     onPressed: _isWithdrawalSubmitting
                         ? null
                         : () async {
+                            final minTokens = _wallet?.minimumWithdrawalTokens ??
+                                WalletSnapshot.defaultMinimumWithdrawalTokens;
                             final tokens = int.tryParse(controller.text) ?? 0;
-                            if (tokens < 1000) {
+                            if (tokens < minTokens) {
                               setSheetState(() => errorMessage =
-                                  'Minimum withdrawal is 1000 tokens.');
+                                  'Minimum withdrawal is $minTokens tokens.');
                               return;
                             }
                             if (_withdrawalIdempotencyAmount != tokens) {
@@ -626,21 +667,31 @@ class _SpeakerDashboardState extends State<SpeakerDashboard> {
                               _withdrawalIdempotencyKey =
                                   ApiService.newIdempotencyKey();
                             }
+                            final messenger = ScaffoldMessenger.of(this.context);
+                            final sheetNavigator = Navigator.of(sheetContext);
                             setState(() => _isWithdrawalSubmitting = true);
                             setSheetState(() => errorMessage = null);
                             try {
-                              await ApiService.instance.requestWithdrawal(
+                              final response = await ApiService.instance.requestWithdrawal(
                                 tokenAmount: tokens,
                                 idempotencyKey: _withdrawalIdempotencyKey!,
                               );
                               _withdrawalIdempotencyKey = null;
                               _withdrawalIdempotencyAmount = null;
                               if (!mounted) return;
-                              Navigator.pop(sheetContext);
+                              if (sheetNavigator.canPop()) {
+                                sheetNavigator.pop();
+                              }
                               await _loadWallet();
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('Withdrawal request submitted.'),
+                              if (!mounted) return;
+                              final serverMsg = response['message']?.toString();
+                              messenger.showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    (serverMsg != null && serverMsg.isNotEmpty)
+                                        ? serverMsg
+                                        : 'Withdrawal request submitted.',
+                                  ),
                                   backgroundColor: Colors.green,
                                 ),
                               );

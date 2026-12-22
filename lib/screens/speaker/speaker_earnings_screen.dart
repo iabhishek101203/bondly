@@ -119,7 +119,7 @@ class _SpeakerEarningsScreenState extends State<SpeakerEarningsScreen> {
         : widget.errorMessage != null
             ? 'Wallet unavailable'
             : active
-                ? '₹${((balance ?? 0) * (wallet?.currencyPerToken ?? 0.5)).toStringAsFixed(2)}'
+                ? wallet!.formatInr(balance ?? 0)
                 : 'Pending opening-balance review';
 
     return Container(
@@ -162,7 +162,7 @@ class _SpeakerEarningsScreenState extends State<SpeakerEarningsScreen> {
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
-                'Total Withdrawn: ₹${((wallet.totalWithdrawnTokens ?? 0) * wallet.currencyPerToken).toStringAsFixed(2)}',
+                'Total Withdrawn: ${wallet.formatInr(wallet.totalWithdrawnTokens ?? 0)}',
                 style: const TextStyle(color: Colors.white, fontSize: 12),
               ),
             ),
@@ -181,6 +181,12 @@ class _SpeakerEarningsScreenState extends State<SpeakerEarningsScreen> {
   }
 
   Widget _buildHowEarningsWork() {
+    final sharePct =
+        widget.wallet?.speakerSharePercent ?? WalletSnapshot.defaultSpeakerSharePercent;
+    final platformPct = 100 - sharePct;
+    final rate = (widget.wallet?.currencyPerToken ?? WalletSnapshot.defaultCurrencyPerToken)
+        .toStringAsFixed(2);
+    final minWithdraw = widget.wallet?.minimumWithdrawalInrLabel ?? '₹500.00';
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -202,10 +208,10 @@ class _SpeakerEarningsScreenState extends State<SpeakerEarningsScreen> {
           const SizedBox(height: 12),
           ...[
             '🎁  Listener sends a gift',
-            '💰  You earn 50% of its token value',
-            '🏦  Bondly retains the remaining 50%',
-            '💵  1 token = ₹0.50',
-            '📤  Minimum withdrawal: ₹500',
+            '💰  You earn $sharePct% of its token value',
+            '🏦  Bondly retains the remaining $platformPct%',
+            '💵  1 token = ₹$rate',
+            '📤  Minimum withdrawal: $minWithdraw',
           ].map(
             (line) => Padding(
               padding: const EdgeInsets.only(bottom: 8),

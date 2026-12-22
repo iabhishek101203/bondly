@@ -35,6 +35,12 @@ class BondlyUser(models.Model):
         APPROVED = 'approved', 'Approved'
         REJECTED = 'rejected', 'Rejected'
 
+    class SpeakerApplicationStatus(models.TextChoices):
+        NONE = 'none', 'Not Requested'
+        PENDING = 'pending', 'Pending Review'
+        APPROVED = 'approved', 'Approved'
+        REJECTED = 'rejected', 'Rejected'
+
     # ── Identity ─────────────────────────────────────────────────────
     firebase_uid = models.CharField(max_length=128, unique=True, db_index=True)
     email = models.EmailField(blank=True, default='')
@@ -46,6 +52,11 @@ class BondlyUser(models.Model):
         max_length=10, choices=Role.choices, default=Role.LISTENER
     )
     role_initialized = models.BooleanField(default=False)
+    speaker_application_status = models.CharField(
+        max_length=12,
+        choices=SpeakerApplicationStatus.choices,
+        default=SpeakerApplicationStatus.NONE,
+    )
 
     # ── KYC status mirror (Firestore is primary; Django is audit record) ──
     kyc_status = models.CharField(

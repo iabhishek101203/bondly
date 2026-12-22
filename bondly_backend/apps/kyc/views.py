@@ -62,8 +62,9 @@ def submit_kyc(request):
     if existing:
         # Re-submission — update the record and reset to pending
         for field, val in data.items():
-            if val:
-                setattr(existing, field, val)
+            if field == 'firestore_kyc_id' and not val:
+                continue
+            setattr(existing, field, val)
         existing.status = KycRequest.Status.PENDING
         existing.rejection_reason = ''
         existing.reviewed_at = None

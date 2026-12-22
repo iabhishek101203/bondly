@@ -34,6 +34,7 @@ class WalletOperation(models.Model):
         SIGNUP_BONUS = 'signup_bonus', 'Signup bonus'
         PAYMENT = 'payment', 'Verified payment'
         GIFT = 'gift', 'Gift'
+        CALL_CHARGE = 'call_charge', 'Call charge'
         DAILY_REWARD = 'daily_reward', 'Daily reward'
         WITHDRAWAL_RESERVE = 'withdrawal_reserve', 'Withdrawal reservation'
         WITHDRAWAL_REFUND = 'withdrawal_refund', 'Withdrawal refund'

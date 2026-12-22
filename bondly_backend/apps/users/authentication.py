@@ -128,28 +128,36 @@ class FirebaseAuthentication(BaseAuthentication):
     def _get_or_create_user(self, uid: str, decoded_token: dict):
         """
         Find the BondlyUser by firebase_uid, or create a new one.
-        Also syncs email from Firebase if available.
+        Also syncs identity fields from Firebase if available.
         """
         from apps.users.models import BondlyUser
         email = decoded_token.get('email', '')
         name = decoded_token.get('name', '') or email.split('@')[0]
+        phone = decoded_token.get('phone_number', '')
 
         user, created = BondlyUser.objects.get_or_create(
             firebase_uid=uid,
             defaults={
                 'email': email,
                 'name': name,
+                'phone': phone,
             }
         )
 
         if not created:
-            # Keep email in sync with Firebase Auth
+            # Keep verified identity fields in sync with Firebase Auth.
             changed = False
             if email and user.email != email:
                 user.email = email
                 changed = True
+            if name and not user.name:
+                user.name = name
+                changed = True
+            if phone and not user.phone:
+                user.phone = phone
+                changed = True
             if changed:
-                user.save(update_fields=['email'])
+                user.save(update_fields=['email', 'name', 'phone', 'updated_at'])
 
         return user
 

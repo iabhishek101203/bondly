@@ -74,6 +74,25 @@ class FirebaseAuthenticationTest(TestCase):
         response = client.get('/api/users/me/')
         self.assertIn(response.status_code, [401, 403])
 
+    @patch('apps.users.authentication.verify_firebase_token')
+    def test_existing_user_syncs_missing_verified_identity_fields(self, mock_verify):
+        user = make_user(name='', firebase_uid='sync_identity_uid')
+        mock_verify.return_value = {
+            'uid': user.firebase_uid,
+            'email': 'synced@example.com',
+            'name': 'Synced Name',
+            'phone_number': '+91 9876543210',
+        }
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION='Bearer fake-valid-token')
+        response = client.get('/api/users/me/')
+
+        self.assertEqual(response.status_code, 200)
+        user.refresh_from_db()
+        self.assertEqual(user.email, 'synced@example.com')
+        self.assertEqual(user.name, 'Synced Name')
+        self.assertEqual(user.phone, '+91 9876543210')
+
 
 # ── User Profile Tests ─────────────────────────────────────────────────
 
@@ -100,6 +119,36 @@ class UserProfileTest(TestCase):
         self.assertEqual(response.status_code, 200)
         self.user.refresh_from_db()
         self.assertEqual(self.user.name, 'Updated Name')
+
+    def test_put_me_rejects_blank_name(self):
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'name': '   '}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.name, 'Test User')
+
+    def test_put_me_rejects_invalid_phone(self):
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'phone': 'not-a-phone'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.phone, '')
+
+    def test_put_me_accepts_valid_phone(self):
+        response = self.client.put(
+            '/api/users/me/',
+            data=json.dumps({'phone': '+91 98765-43210'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.phone, '+91 98765-43210')
 
     def test_put_me_initializes_listener_role_once(self):
         response = self.client.put(
@@ -188,7 +237,28 @@ class UserProfileTest(TestCase):
         other = make_user(firebase_uid='uid_other_002', name='Other User')
         response = self.client.get(f'/api/users/{other.firebase_uid}/')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['data']['name'], 'Other User')
+        data = response.json()['data']
+        self.assertEqual(data['name'], 'Other User')
+        self.assertNotIn('email', data)
+        self.assertNotIn('phone', data)
+        self.assertNotIn('kyc_status', data)
+
+    def test_speaker_request_marks_pending_without_granting_speaker_role(self):
+        first = self.client.post('/api/users/me/speaker-request/')
+        self.assertEqual(first.status_code, 201)
+        data = first.json()['data']
+        self.assertEqual(data['role'], 'listener')
+        self.assertEqual(data['speaker_application_status'], 'pending')
+
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.role, 'listener')
+        self.assertTrue(self.user.role_initialized)
+        self.assertEqual(self.user.speaker_application_status, 'pending')
+
+        # Idempotent retry
+        second = self.client.post('/api/users/me/speaker-request/')
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()['data']['speaker_application_status'], 'pending')
 
     def test_get_nonexistent_user_returns_404(self):
         response = self.client.get('/api/users/does_not_exist/')

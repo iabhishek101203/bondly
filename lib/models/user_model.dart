@@ -1,7 +1,5 @@
 // lib/models/user_model.dart
 
-import 'package:cloud_firestore/cloud_firestore.dart';
-
 class UserModel {
   final String uid;
   final String name;
@@ -11,11 +9,6 @@ class UserModel {
   final String gender;      // 'male' | 'female' | 'other'
   final String preference;  // 'male' | 'female' | 'any'
   final String kycStatus;   // 'none' | 'pending' | 'approved' | 'rejected'
-  final int tokens;
-  final int earningTokens;
-  final int totalWithdrawn;
-  final int streak;
-  final DateTime? lastCallDate;
   final List<String> interests;
   final bool isOnline;
   final bool isLive;
@@ -36,11 +29,6 @@ class UserModel {
     this.gender = 'other',
     this.preference = 'any',
     this.kycStatus = 'none',
-    this.tokens = 0,
-    this.earningTokens = 0,
-    this.totalWithdrawn = 0,
-    this.streak = 0,
-    this.lastCallDate,
     this.interests = const [],
     this.isOnline = false,
     this.isLive = false,
@@ -56,7 +44,6 @@ class UserModel {
   bool get isSpeaker => role == 'speaker';
   bool get isListener => role == 'listener';
   bool get isKycApproved => kycStatus == 'approved';
-  double get earningsInr => earningTokens * 0.50;
 
   factory UserModel.fromMap(Map<String, dynamic> map, String id) {
     return UserModel(
@@ -68,11 +55,6 @@ class UserModel {
       gender: map['gender'] ?? 'other',
       preference: map['preference'] ?? 'any',
       kycStatus: map['kycStatus'] ?? 'none',
-      tokens: (map['tokens'] ?? 0) as int,
-      earningTokens: (map['earningTokens'] ?? 0) as int,
-      totalWithdrawn: (map['totalWithdrawn'] ?? 0) as int,
-      streak: (map['streak'] ?? 0) as int,
-      lastCallDate: (map['lastCallDate'] as Timestamp?)?.toDate(),
       interests: List<String>.from(map['interests'] ?? []),
       isOnline: map['isOnline'] ?? false,
       isLive: map['isLive'] ?? false,

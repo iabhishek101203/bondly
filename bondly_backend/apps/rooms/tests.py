@@ -114,3 +114,34 @@ class RoomEndTest(TestCase):
         client = auth_client(other)
         response = client.post(f'/api/rooms/{self.room.id}/end/')
         self.assertEqual(response.status_code, 403)
+
+    def test_host_sync_rejects_negative_participants(self):
+        response = self.client.post(
+            f'/api/rooms/{self.room.id}/sync/',
+            data=json.dumps({'peak_participants': -1}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_non_host_cannot_sync_room(self):
+        other = make_user(uid='uid_r_sync_other')
+        response = auth_client(other).post(
+            f'/api/rooms/{self.room.id}/sync/',
+            data=json.dumps({'peak_participants': 20}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_financial_room_fields_cannot_be_set_by_client(self):
+        response = self.client.post(
+            f'/api/rooms/{self.room.id}/end/',
+            data=json.dumps({
+                'total_gifts_tokens': 9999,
+                'speaker_earned_tokens': 9999,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.total_gifts_tokens, 0)
+        self.assertEqual(self.room.speaker_earned_tokens, 0)

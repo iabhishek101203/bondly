@@ -8,18 +8,15 @@ from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from .models import KycRequest
+from .validators import is_kyc_bank_details_valid
 from apps.users.models import BondlyUser
 
 logger = logging.getLogger(__name__)
 
 
 def _kyc_bank_details_complete(kyc: KycRequest) -> bool:
-    """Mandatory payout fields must be present and non-blank."""
-    return bool(
-        (kyc.bank_name or '').strip()
-        and (kyc.bank_account_last4 or '').strip()
-        and (kyc.ifsc_code or '').strip()
-    )
+    """Mandatory payout fields must be present, non-blank, and format-valid."""
+    return is_kyc_bank_details_valid(kyc)
 
 
 def _sync_user_kyc_status(kyc: KycRequest):
@@ -56,7 +53,7 @@ class KycRequestAdmin(admin.ModelAdmin):
             'fields': ('aadhar_last4', 'pan_number', 'phone'),
         }),
         ('Bank Details', {
-            'fields': ('bank_name', 'bank_account_last4', 'ifsc_code', 'upi_id'),
+            'fields': ('account_holder_name', 'bank_name', 'bank_account_last4', 'ifsc_code', 'upi_id'),
         }),
         ('Review', {
             'fields': ('status', 'rejection_reason', 'reviewed_at', 'reviewed_by'),

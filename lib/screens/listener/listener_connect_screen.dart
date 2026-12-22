@@ -60,6 +60,12 @@ class ListenerConnectScreen extends StatelessWidget {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return const Center(child: CircularProgressIndicator(color: AppColors.primaryPink));
                   }
+                  if (snapshot.hasError) {
+                    return const Center(
+                      child: Text('Could not load online speakers.',
+                          style: TextStyle(color: Colors.white54, fontSize: 14)),
+                    );
+                  }
                   final speakers = snapshot.data ?? [];
                   if (speakers.isEmpty) {
                     return const Center(

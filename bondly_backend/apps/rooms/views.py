@@ -92,16 +92,17 @@ def room_end(request, pk: int):
 
     room.is_live   = False
     room.ended_at  = timezone.now()
-    # Accept optional stats snapshot from Flutter
+    # Only participant count is mirrored. Gift and earnings totals come from
+    # authenticated wallet operations, never from Flutter.
     peak = request.data.get('peak_participants')
-    gifts = request.data.get('total_gifts_tokens')
-    earned = request.data.get('speaker_earned_tokens')
     if peak is not None:
-        room.peak_participants = int(peak)
-    if gifts is not None:
-        room.total_gifts_tokens = int(gifts)
-    if earned is not None:
-        room.speaker_earned_tokens = int(earned)
+        try:
+            peak = int(peak)
+            if peak < 0:
+                raise ValueError
+            room.peak_participants = max(room.peak_participants, peak)
+        except (TypeError, ValueError):
+            return _error('peak_participants must be a non-negative integer.')
     room.save()
 
     logger.info('Room ended: id=%d host=%s duration=%s min',
@@ -118,20 +119,21 @@ def room_sync(request, pk: int):
     except Room.DoesNotExist:
         return _error('Room not found.', status_code=status.HTTP_404_NOT_FOUND)
 
-    peak   = request.data.get('peak_participants')
-    gifts  = request.data.get('total_gifts_tokens')
-    earned = request.data.get('speaker_earned_tokens')
+    user: BondlyUser = request.user
+    if room.host_id != user.id:
+        return _error('Only the host can sync this room.', status_code=status.HTTP_403_FORBIDDEN)
 
+    peak = request.data.get('peak_participants')
     update_fields = []
     if peak is not None:
-        room.peak_participants = max(room.peak_participants, int(peak))
-        update_fields.append('peak_participants')
-    if gifts is not None:
-        room.total_gifts_tokens = int(gifts)
-        update_fields.append('total_gifts_tokens')
-    if earned is not None:
-        room.speaker_earned_tokens = int(earned)
-        update_fields.append('speaker_earned_tokens')
+        try:
+            peak = int(peak)
+            if peak < 0:
+                raise ValueError
+            room.peak_participants = max(room.peak_participants, peak)
+            update_fields.append('peak_participants')
+        except (TypeError, ValueError):
+            return _error('peak_participants must be a non-negative integer.')
 
     if update_fields:
         room.save(update_fields=update_fields)

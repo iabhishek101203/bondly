@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import '../../utils/colors.dart';
 import '../../utils/avatar_utils.dart';
 import '../../models/user_model.dart';
+import '../../services/api_service.dart';
 import '../../services/firestore_service.dart';
 
 class GoLiveScreen extends StatefulWidget {
@@ -41,17 +42,39 @@ class _GoLiveScreenState extends State<GoLiveScreen> {
       return;
     }
     setState(() => _isStarting = true);
+    String? firestoreRoomId;
     try {
-      await _fs.createRoom(
-        title: _titleController.text.trim(),
+      final title = _titleController.text.trim();
+      firestoreRoomId = await _fs.createRoom(
+        title: title,
         category: _selectedCategory,
+      );
+      await ApiService.instance.createRoom(
+        title: title,
+        category: _selectedCategory,
+        firestoreId: firestoreRoomId,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('You are now LIVE! 🔴'), backgroundColor: Colors.green),
       );
       Navigator.pop(context);
+    } on ApiException catch (e) {
+      if (firestoreRoomId != null) {
+        try {
+          await _fs.endRoom(firestoreRoomId);
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message), backgroundColor: Colors.red),
+      );
     } catch (e) {
+      if (firestoreRoomId != null) {
+        try {
+          await _fs.endRoom(firestoreRoomId);
+        } catch (_) {}
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Error: $e'), backgroundColor: Colors.red),

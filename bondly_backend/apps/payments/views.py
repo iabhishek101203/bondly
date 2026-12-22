@@ -17,6 +17,7 @@ Security:
 import hashlib
 import hmac
 import logging
+from django.db import IntegrityError
 
 from django.conf import settings
 from django.db import transaction
@@ -27,8 +28,13 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 
-from .models import Payment
-from .serializers import PaymentSerializer, CreateOrderSerializer, VerifyPaymentSerializer
+from .models import Payment, RazorpayWebhookEvent
+from .serializers import (
+    PaymentSerializer,
+    CreateOrderSerializer,
+    VerifyPaymentSerializer,
+    CancelPaymentSerializer,
+)
 from .catalog import TOKEN_PACKAGES
 from apps.users.models import BondlyUser
 from apps.wallet.services import WalletService
@@ -64,16 +70,33 @@ def _verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -
     return hmac.compare_digest(expected, signature)
 
 
+class GatewayPaymentPending(Exception):
+    """Raised when Razorpay reports the payment is authorized/created, not yet captured."""
+
+
+class GatewayPaymentFailed(Exception):
+    """Raised when Razorpay reports the payment has failed."""
+
+
 def _gateway_payment_matches(payment, payment_id):
     """Confirm the SDK callback references a captured, correctly priced order."""
     razorpay_payment = _get_razorpay_client().payment.fetch(payment_id)
-    return (
-        razorpay_payment.get('id') == payment_id
-        and razorpay_payment.get('order_id') == payment.razorpay_order_id
-        and razorpay_payment.get('status') == 'captured'
-        and razorpay_payment.get('amount') == payment.amount_paise
-        and razorpay_payment.get('currency') == 'INR'
-    )
+    if (
+        razorpay_payment.get('id') != payment_id
+        or razorpay_payment.get('order_id') != payment.razorpay_order_id
+        or razorpay_payment.get('amount') != payment.amount_paise
+        or razorpay_payment.get('currency') != 'INR'
+    ):
+        return False
+
+    rz_status = razorpay_payment.get('status')
+    if rz_status == 'captured':
+        return True
+    if rz_status in ('created', 'authorized'):
+        raise GatewayPaymentPending('Payment is pending capture confirmation.')
+    if rz_status == 'failed':
+        raise GatewayPaymentFailed('Payment failed at Razorpay.')
+    return False
 
 
 # ── POST /api/payments/create-order/ ─────────────────────────────────
@@ -101,6 +124,15 @@ def create_order(request):
         client = _get_razorpay_client()
         with transaction.atomic():
             user = BondlyUser.objects.select_for_update().get(pk=user.pk)
+            existing_key = Payment.objects.filter(
+                idempotency_key=data['idempotency_key']
+            ).first()
+            if existing_key is not None:
+                if existing_key.user_id != user.pk:
+                    return _error(
+                        'Idempotency key belongs to another user.',
+                        status_code=status.HTTP_409_CONFLICT,
+                    )
             payment = Payment.objects.filter(
                 user=user, idempotency_key=data['idempotency_key']
             ).first()
@@ -114,9 +146,20 @@ def create_order(request):
                         'package_id': data['package_id'],
                     },
                 })
+                rz_order_id = str(rz_order.get('id') or '').strip()
+                if not rz_order_id:
+                    raise ValueError('Razorpay did not return an order ID.')
+                if isinstance(rz_order, dict) and hasattr(client.order, 'fetch'):
+                    fetched_order = client.order.fetch(rz_order_id)
+                    if isinstance(fetched_order, dict) and (
+                        str(fetched_order.get('id') or '') != rz_order_id
+                        or fetched_order.get('amount') != package['amount_paise']
+                        or fetched_order.get('currency') != 'INR'
+                    ):
+                        raise ValueError('Razorpay order did not match the server package.')
                 payment = Payment.objects.create(
                     user=user,
-                    razorpay_order_id=rz_order['id'],
+                    razorpay_order_id=rz_order_id,
                     package_id=data['package_id'],
                     tokens=package['tokens'],
                     bonus_tokens=package['bonus_tokens'],
@@ -203,6 +246,32 @@ def verify_payment(request):
     try:
         if not _gateway_payment_matches(payment, payment_id):
             return _error('Razorpay payment is not captured for this order.', status_code=status.HTTP_400_BAD_REQUEST)
+    except GatewayPaymentPending as exc:
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            if not locked.tokens_credited and locked.status == Payment.Status.CREATED:
+                locked.status = Payment.Status.PENDING
+                if not locked.razorpay_payment_id:
+                    locked.razorpay_payment_id = payment_id
+                locked.save(update_fields=['status', 'razorpay_payment_id'])
+        return _success(
+            data={
+                'status': 'pending',
+                'pending': True,
+                'tokens_awarded': 0,
+            },
+            message=str(exc),
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+    except GatewayPaymentFailed as exc:
+        with transaction.atomic():
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            if not locked.tokens_credited and locked.status != Payment.Status.COMPLETED:
+                locked.status = Payment.Status.FAILED
+                if not locked.razorpay_payment_id:
+                    locked.razorpay_payment_id = payment_id
+                locked.save(update_fields=['status', 'razorpay_payment_id'])
+        return _error(str(exc), status_code=status.HTTP_400_BAD_REQUEST)
     except Exception:
         logger.exception('Could not verify captured Razorpay payment %s.', payment_id)
         return _error(
@@ -221,6 +290,14 @@ def verify_payment(request):
             if payment.razorpay_payment_id and payment.razorpay_payment_id != payment_id:
                 return _error(
                     'Order is already associated with another payment.',
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+            duplicate = Payment.objects.filter(
+                razorpay_payment_id=payment_id
+            ).exclude(pk=payment.pk).first()
+            if duplicate:
+                return _error(
+                    'Payment ID is already associated with another order.',
                     status_code=status.HTTP_409_CONFLICT,
                 )
             payment.razorpay_payment_id = payment_id
@@ -254,6 +331,43 @@ def verify_payment(request):
     )
 
 
+# ── POST /api/payments/cancel/ ───────────────────────────────────────
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def cancel_payment(request):
+    """Record a client cancellation/SDK failure for an existing order."""
+    serializer = CancelPaymentSerializer(data=request.data)
+    if not serializer.is_valid():
+        return _error('Invalid cancellation data.', errors=serializer.errors)
+
+    order_id = serializer.validated_data['razorpay_order_id']
+    try:
+        with transaction.atomic():
+            payment = Payment.objects.select_for_update().get(
+                razorpay_order_id=order_id,
+                user=request.user,
+            )
+            if (
+                payment.status in (Payment.Status.CREATED, Payment.Status.PENDING)
+                and not payment.razorpay_payment_id
+                and not payment.tokens_credited
+            ):
+                payment.status = Payment.Status.CANCELLED
+                payment.save(update_fields=['status'])
+    except Payment.DoesNotExist:
+        return _error(
+            'Payment order not found.',
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    return _success(
+        data={'status': payment.status},
+        message='Payment cancelled.' if payment.status == Payment.Status.CANCELLED
+        else 'Payment cannot be cancelled after payment authorization or capture.',
+    )
+
+
 # ── POST /api/payments/webhook/ ──────────────────────────────────────
 
 @csrf_exempt
@@ -283,14 +397,98 @@ def razorpay_webhook(request):
         return Response({'error': 'Invalid signature'}, status=status.HTTP_400_BAD_REQUEST)
 
     event = request.data.get('event', '')
-    if event != 'payment.captured':
-        # Acknowledge but ignore other events
-        return Response({'received': True}, status=status.HTTP_200_OK)
-
     payload     = request.data.get('payload', {})
     payment_obj = payload.get('payment', {}).get('entity', {})
     order_id    = payment_obj.get('order_id', '')
     payment_id  = payment_obj.get('id', '')
+    event_id = request.META.get('HTTP_X_RAZORPAY_EVENT_ID', '').strip()
+
+    if event_id:
+        existing_event = RazorpayWebhookEvent.objects.filter(event_id=event_id).first()
+        if existing_event:
+            return Response(
+                {'received': True, 'already_processed': True},
+                status=status.HTTP_200_OK,
+            )
+
+    if event == 'payment.authorized':
+        if order_id:
+            with transaction.atomic():
+                locked = Payment.objects.select_for_update().filter(razorpay_order_id=order_id).first()
+                if event_id:
+                    try:
+                        RazorpayWebhookEvent.objects.create(
+                            event_id=event_id,
+                            event=event,
+                            payment=locked,
+                            payload=payload,
+                        )
+                    except IntegrityError:
+                        return Response(
+                            {'received': True, 'already_processed': True},
+                            status=status.HTTP_200_OK,
+                        )
+                if locked and not locked.tokens_credited and locked.status == Payment.Status.CREATED:
+                    locked.status = Payment.Status.PENDING
+                    if payment_id and not locked.razorpay_payment_id:
+                        locked.razorpay_payment_id = payment_id
+                    locked.save(update_fields=['status', 'razorpay_payment_id'])
+        elif event_id:
+            try:
+                with transaction.atomic():
+                    RazorpayWebhookEvent.objects.create(
+                        event_id=event_id,
+                        event=event,
+                        payload=payload,
+                    )
+            except IntegrityError:
+                return Response(
+                    {'received': True, 'already_processed': True},
+                    status=status.HTTP_200_OK,
+                )
+        return Response({'received': True, 'status': 'pending'}, status=status.HTTP_200_OK)
+
+    if event == 'payment.failed':
+        if order_id:
+            with transaction.atomic():
+                locked = Payment.objects.select_for_update().filter(razorpay_order_id=order_id).first()
+                if event_id:
+                    try:
+                        RazorpayWebhookEvent.objects.create(
+                            event_id=event_id,
+                            event=event,
+                            payment=locked,
+                            payload=payload,
+                        )
+                    except IntegrityError:
+                        return Response(
+                            {'received': True, 'already_processed': True},
+                            status=status.HTTP_200_OK,
+                        )
+                if locked and not locked.tokens_credited and locked.status != Payment.Status.COMPLETED:
+                    locked.status = Payment.Status.FAILED
+                    if payment_id and not locked.razorpay_payment_id:
+                        locked.razorpay_payment_id = payment_id
+                    locked.save(update_fields=['status', 'razorpay_payment_id'])
+        elif event_id:
+            try:
+                with transaction.atomic():
+                    RazorpayWebhookEvent.objects.create(
+                        event_id=event_id,
+                        event=event,
+                        payload=payload,
+                    )
+            except IntegrityError:
+                return Response(
+                    {'received': True, 'already_processed': True},
+                    status=status.HTTP_200_OK,
+                )
+        return Response({'received': True, 'status': 'failed'}, status=status.HTTP_200_OK)
+
+    if event != 'payment.captured':
+        # Acknowledge but ignore other events
+        return Response({'received': True}, status=status.HTTP_200_OK)
+
     if not order_id or not payment_id:
         logger.error('Webhook missing order_id or payment_id.')
         return Response({'error': 'Missing data'}, status=status.HTTP_400_BAD_REQUEST)
@@ -309,14 +507,58 @@ def razorpay_webhook(request):
         return Response({'error': 'Captured payment does not match order.'}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
+        if not _gateway_payment_matches(payment, payment_id):
+            return Response(
+                {'error': 'Razorpay capture verification failed.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+    except GatewayPaymentPending:
+        return Response(
+            {'received': True, 'status': 'pending'},
+            status=status.HTTP_202_ACCEPTED,
+        )
+    except GatewayPaymentFailed:
+        return Response(
+            {'received': True, 'status': 'failed'},
+            status=status.HTTP_200_OK,
+        )
+    except Exception:
+        logger.exception('Could not independently fetch captured payment %s.', payment_id)
+        return Response(
+            {'error': 'Payment verification service unavailable.'},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    try:
         with transaction.atomic():
             payment = Payment.objects.select_for_update().get(pk=payment.pk)
+            if event_id:
+                try:
+                    RazorpayWebhookEvent.objects.create(
+                        event_id=event_id,
+                        event=event,
+                        payment=payment,
+                        payload=payload,
+                    )
+                except IntegrityError:
+                    return Response(
+                        {'received': True, 'already_processed': True},
+                        status=status.HTTP_200_OK,
+                    )
             if payment.tokens_credited:
                 if payment.razorpay_payment_id != payment_id:
                     return Response({'error': 'Order was credited for another payment.'}, status=status.HTTP_409_CONFLICT)
                 return Response({'received': True, 'already_processed': True}, status=status.HTTP_200_OK)
             if payment.razorpay_payment_id and payment.razorpay_payment_id != payment_id:
                 return Response({'error': 'Order is associated with another payment.'}, status=status.HTTP_409_CONFLICT)
+            duplicate = Payment.objects.filter(
+                razorpay_payment_id=payment_id
+            ).exclude(pk=payment.pk).first()
+            if duplicate:
+                return Response(
+                    {'error': 'Payment ID is associated with another order.'},
+                    status=status.HTTP_409_CONFLICT,
+                )
             payment.razorpay_payment_id = payment_id
             WalletService.credit_payment(payment=payment)
             payment.status = Payment.Status.COMPLETED

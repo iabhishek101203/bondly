@@ -12,7 +12,8 @@ from apps.payments.models import Payment
 from apps.users.models import BondlyUser
 from apps.wallet.models import Wallet, WalletOperation, WalletTransaction
 from apps.wallet.services import (
-    InsufficientBalance, WalletNotActive, WalletService,
+    DuplicateIdempotencyKey, InsufficientBalance, WalletNotActive, WalletError,
+    WalletService,
 )
 from apps.withdrawals.models import Withdrawal
 
@@ -64,8 +65,26 @@ class WalletServiceTests(TestCase):
         speaker_wallet.refresh_from_db()
         self.assertEqual(operation.pk, duplicate.pk)
         self.assertEqual(sender_wallet.token_balance, 10)
-        self.assertEqual(speaker_wallet.earning_balance, 5)
+        self.assertEqual(speaker_wallet.earning_balance, 7)
         self.assertEqual(WalletTransaction.objects.filter(operation=operation).count(), 2)
+
+    def test_gift_idempotency_rejects_a_different_room(self):
+        sender, sender_wallet = make_wallet_user('gift-room-sender', tokens=20)
+        speaker, _ = make_wallet_user('gift-room-speaker', role='speaker')
+
+        WalletService.send_gift(
+            sender=sender, speaker=speaker, gift_id='rose',
+            idempotency_key='room-key', room_id='room-a',
+        )
+
+        with self.assertRaises(DuplicateIdempotencyKey):
+            WalletService.send_gift(
+                sender=sender, speaker=speaker, gift_id='rose',
+                idempotency_key='room-key', room_id='room-b',
+            )
+
+        sender_wallet.refresh_from_db()
+        self.assertEqual(sender_wallet.token_balance, 10)
 
     def test_daily_reward_duplicate_only_credits_once(self):
         user, wallet = make_wallet_user('reward-user')
@@ -158,6 +177,7 @@ class WalletApiTests(TestCase):
         KycRequest.objects.create(
             user=self.speaker,
             status=KycRequest.Status.APPROVED,
+            account_holder_name='Speaker Kumar',
             bank_name='SBI',
             bank_account_last4='1234',
             ifsc_code='SBIN0001234',
@@ -222,6 +242,53 @@ class WalletApiTests(TestCase):
             1,
         )
 
+    def test_completion_requires_processing_state(self):
+        response = self.client.post(
+            '/api/withdrawals/request/',
+            data=json.dumps({'token_amount': 1000, 'idempotency_key': 'withdraw-pending-complete'}),
+            content_type='application/json',
+        )
+        withdrawal = Withdrawal.objects.get(pk=response.json()['data']['id'])
+
+        with self.assertRaises(WalletError):
+            WalletService.complete_withdrawal(
+                withdrawal=withdrawal,
+                processed_by='admin',
+            )
+
+        withdrawal.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual(withdrawal.status, Withdrawal.Status.PENDING)
+        self.assertEqual(self.wallet.earning_balance, 1000)
+        self.assertEqual(self.wallet.total_withdrawn_tokens, 0)
+
+    def test_completed_withdrawal_cannot_be_failed_or_refunded(self):
+        response = self.client.post(
+            '/api/withdrawals/request/',
+            data=json.dumps({'token_amount': 1000, 'idempotency_key': 'withdraw-complete-first'}),
+            content_type='application/json',
+        )
+        withdrawal = Withdrawal.objects.get(pk=response.json()['data']['id'])
+        withdrawal.status = Withdrawal.Status.PROCESSING
+        withdrawal.save(update_fields=['status'])
+
+        WalletService.complete_withdrawal(
+            withdrawal=withdrawal,
+            processed_by='admin',
+        )
+        with self.assertRaises(WalletError):
+            WalletService.fail_withdrawal(
+                withdrawal=withdrawal,
+                processed_by='admin',
+                reason='Cannot refund completed payout.',
+            )
+
+        withdrawal.refresh_from_db()
+        self.wallet.refresh_from_db()
+        self.assertEqual(withdrawal.status, Withdrawal.Status.COMPLETED)
+        self.assertEqual(self.wallet.earning_balance, 1000)
+        self.assertEqual(self.wallet.total_withdrawn_tokens, 1000)
+
     def test_unauthenticated_financial_mutation_is_rejected(self):
         response = APIClient().post(
             '/api/wallet/gifts/',
@@ -234,6 +301,92 @@ class WalletApiTests(TestCase):
             content_type='application/json',
         )
         self.assertIn(response.status_code, (401, 403))
+
+    @patch('apps.wallet.views._is_live_room_for_speaker', side_effect=RuntimeError('firebase down'))
+    def test_firebase_outage_during_gift_verification_returns_503_without_debit(self, mock_live):
+        listener, wallet = make_wallet_user('gift-outage-listener', tokens=100)
+        client = APIClient()
+        client.force_authenticate(user=listener)
+
+        response = client.post(
+            '/api/wallet/gifts/',
+            data=json.dumps({
+                'speaker_uid': self.speaker.firebase_uid,
+                'room_id': 'room-1',
+                'gift_id': 'rose',
+                'idempotency_key': 'gift-outage-1',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 503)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.token_balance, 100)
+        self.assertFalse(WalletOperation.objects.filter(user=listener).exists())
+
+    @patch('apps.wallet.views._publish_gift', side_effect=RuntimeError('firestore publish timeout'))
+    @patch('apps.wallet.views._is_live_room_for_speaker', return_value=True)
+    def test_firestore_publish_outage_after_commit_records_platform_commission(self, mock_live, mock_pub):
+        listener, wallet = make_wallet_user('gift-pub-outage', tokens=100)
+        client = APIClient()
+        client.force_authenticate(user=listener)
+
+        response = client.post(
+            '/api/wallet/gifts/',
+            data=json.dumps({
+                'speaker_uid': self.speaker.firebase_uid,
+                'room_id': 'room-1',
+                'gift_id': 'rose',
+                'idempotency_key': 'gift-pub-outage-1',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()['data']
+        self.assertFalse(data['animation_published'])
+        op = WalletOperation.objects.get(pk=data['operation_id'])
+        self.assertEqual(op.metadata['tokens'], 10)
+        self.assertEqual(op.metadata['speaker_share'], 7)
+        self.assertEqual(op.metadata['platform_commission'], 3)
+
+    @patch('apps.wallet.views._publish_gift', return_value=True)
+    @patch('apps.wallet.views._is_live_room_for_speaker', side_effect=[True, False])
+    def test_gift_retry_publishes_after_room_ends_without_double_charge(
+        self, mock_live, mock_publish,
+    ):
+        listener, wallet = make_wallet_user('gift-retry-listener', tokens=100)
+        client = APIClient()
+        client.force_authenticate(user=listener)
+        payload = {
+            'speaker_uid': self.speaker.firebase_uid,
+            'room_id': 'room-retry',
+            'gift_id': 'rose',
+            'idempotency_key': 'gift-retry-key',
+        }
+
+        first = client.post(
+            '/api/wallet/gifts/',
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+        payload['room_id'] = 'room-retry'
+        second = client.post(
+            '/api/wallet/gifts/',
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+
+        wallet.refresh_from_db()
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(wallet.token_balance, 90)
+        self.assertEqual(WalletOperation.objects.filter(
+            kind=WalletOperation.Kind.GIFT,
+            user=listener,
+        ).count(), 1)
+        self.assertEqual(mock_live.call_count, 1)
+        self.assertEqual(mock_publish.call_count, 2)
 
 
 class WalletConcurrencyTests(TransactionTestCase):

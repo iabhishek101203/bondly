@@ -18,6 +18,7 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
   final _formKey = GlobalKey<FormState>();
   final _aadharController    = TextEditingController();
   final _panController       = TextEditingController();
+  final _accountHolderController = TextEditingController();
   final _bankAccountController = TextEditingController();
   final _ifscController      = TextEditingController();
   final _bankNameController  = TextEditingController();
@@ -67,6 +68,7 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
   void dispose() {
     _aadharController.dispose();
     _panController.dispose();
+    _accountHolderController.dispose();
     _bankAccountController.dispose();
     _ifscController.dispose();
     _bankNameController.dispose();
@@ -79,13 +81,13 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
     if (!_formKey.currentState!.validate()) return;
     setState(() => _isSubmitting = true);
     try {
-      final bankAccount = _bankAccountController.text.trim();
+      final aadharDigits = _aadharController.text.replaceAll(RegExp(r'\s+'), '');
+      final bankAccountDigits = _bankAccountController.text.replaceAll(RegExp(r'\s+'), '');
       final response = await ApiService.instance.submitKyc({
-        'aadhar_last4': _aadharController.text.trim().substring(
-          _aadharController.text.trim().length - 4,
-        ),
+        'aadhar_last4': aadharDigits.substring(aadharDigits.length - 4),
         'pan_number': _panController.text.trim().toUpperCase(),
-        'bank_account_last4': bankAccount.substring(bankAccount.length - 4),
+        'account_holder_name': _accountHolderController.text.trim(),
+        'bank_account_last4': bankAccountDigits.substring(bankAccountDigits.length - 4),
         'ifsc_code': _ifscController.text.trim().toUpperCase(),
         'bank_name': _bankNameController.text.trim(),
         'upi_id': _upiController.text.trim(),
@@ -330,8 +332,10 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
           keyboardType: TextInputType.number,
           validator: (v) {
             if (v == null || v.trim().isEmpty) return 'Required';
-            final digits = v.replaceAll(' ', '');
-            if (digits.length != 12) return 'Aadhar must be 12 digits';
+            final digits = v.replaceAll(RegExp(r'\s+'), '');
+            if (!RegExp(r'^\d{12}$').hasMatch(digits)) {
+              return 'Aadhar must be 12 digits';
+            }
             return null;
           },
         ),
@@ -381,11 +385,28 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
             style: TextStyle(color: Colors.white54, fontSize: 13)),
         const SizedBox(height: 24),
         _kycField(
+          controller: _accountHolderController,
+          label: 'Account Holder Name',
+          hint: 'Full name as per bank records',
+          icon: '👤',
+          textCapitalization: TextCapitalization.words,
+          validator: (v) {
+            final cleaned = (v ?? '').trim();
+            if (cleaned.isEmpty) return 'Required';
+            if (!RegExp(r"^(?=.*[A-Za-z].*[A-Za-z])[A-Za-z][A-Za-z .'\-]{1,119}$")
+                .hasMatch(cleaned)) {
+              return 'Enter a valid account holder name';
+            }
+            return null;
+          },
+        ),
+        const SizedBox(height: 16),
+        _kycField(
           controller: _bankNameController,
           label: 'Bank Name',
           hint: 'e.g. SBI, HDFC, ICICI',
           icon: '🏦',
-          validator: (v) => v == null || v.trim().isEmpty ? 'Required' : null,
+          validator: (v) => v == null || v.trim().length < 2 ? 'Required' : null,
         ),
         const SizedBox(height: 16),
         _kycField(
@@ -396,7 +417,10 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
           keyboardType: TextInputType.number,
           validator: (v) {
             if (v == null || v.trim().isEmpty) return 'Required';
-            if (v.trim().length < 9) return 'Invalid account number';
+            final digits = v.replaceAll(RegExp(r'\s+'), '');
+            if (!RegExp(r'^\d{9,18}$').hasMatch(digits)) {
+              return 'Account number must be 9 to 18 digits';
+            }
             return null;
           },
         ),
@@ -446,8 +470,9 @@ class _SpeakerKycScreenState extends State<SpeakerKycScreen> {
         ]),
         const SizedBox(height: 16),
         _reviewCard('Bank Details', [
+          {'Holder': _accountHolderController.text.trim()},
           {'Bank': _bankNameController.text.trim()},
-          {'Account': '•••• ${_bankAccountController.text.trim().length >= 4 ? _bankAccountController.text.trim().substring(_bankAccountController.text.trim().length - 4) : '????'}'},
+          {'Account': '•••• ${_bankAccountController.text.replaceAll(RegExp(r'\s+'), '').length >= 4 ? _bankAccountController.text.replaceAll(RegExp(r'\s+'), '').substring(_bankAccountController.text.replaceAll(RegExp(r'\s+'), '').length - 4) : '????'}'},
           {'IFSC': _ifscController.text.trim().toUpperCase()},
           if (_upiController.text.trim().isNotEmpty)
             {'UPI': _upiController.text.trim()},

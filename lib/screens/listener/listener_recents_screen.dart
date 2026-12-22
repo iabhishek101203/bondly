@@ -54,6 +54,12 @@ class ListenerRecentsScreen extends StatelessWidget {
                   if (snapshot.connectionState == ConnectionState.waiting) {
                     return const Center(child: CircularProgressIndicator(color: AppColors.primaryPink));
                   }
+                  if (snapshot.hasError) {
+                    return const Center(
+                      child: Text('Could not load call history.',
+                          style: TextStyle(color: Colors.white54, fontSize: 14)),
+                    );
+                  }
                   final calls = snapshot.data ?? [];
                   if (calls.isEmpty) {
                     return const Center(

@@ -1,33 +1,39 @@
 """
-Bondly Backend — Root URL Configuration
-All API routes under /api/
-Admin at /admin/
+Bondly Backend - root URL configuration.
 """
 
 from django.contrib import admin
-from django.urls import path, include
+from django.db import connection
 from django.http import JsonResponse
+from django.urls import include, path
 
 
 def health_check(request):
-    """Simple health check endpoint for load balancer / uptime monitoring."""
-    return JsonResponse({'status': 'ok', 'service': 'bondly-backend'})
+    try:
+        connection.ensure_connection()
+    except Exception:
+        return JsonResponse(
+            {
+                'status': 'unhealthy',
+                'service': 'bondly-backend',
+                'database': 'unavailable',
+            },
+            status=503,
+        )
+    return JsonResponse(
+        {'status': 'ok', 'service': 'bondly-backend', 'database': 'ok'}
+    )
 
 
 urlpatterns = [
-    # Health check
     path('', health_check),
     path('health/', health_check),
-
-    # Django Admin
     path('admin/', admin.site.urls),
-
-    # API v1
-    path('api/users/',       include('apps.users.urls')),
-    path('api/rooms/',       include('apps.rooms.urls')),
-    path('api/calls/',       include('apps.calls.urls')),
-    path('api/kyc/',         include('apps.kyc.urls')),
-    path('api/payments/',    include('apps.payments.urls')),
+    path('api/users/', include('apps.users.urls')),
+    path('api/rooms/', include('apps.rooms.urls')),
+    path('api/calls/', include('apps.calls.urls')),
+    path('api/kyc/', include('apps.kyc.urls')),
+    path('api/payments/', include('apps.payments.urls')),
     path('api/withdrawals/', include('apps.withdrawals.urls')),
-    path('api/wallet/',     include('apps.wallet.urls')),
+    path('api/wallet/', include('apps.wallet.urls')),
 ]

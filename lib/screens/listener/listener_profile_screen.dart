@@ -98,6 +98,21 @@ class _ListenerProfileScreenState extends State<ListenerProfileScreen> {
               ),
               const SizedBox(height: 16),
 
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () => _editProfile(context),
+                  icon: const Icon(Icons.edit_outlined, color: Colors.white70),
+                  label: const Text('Edit Profile',
+                      style: TextStyle(color: Colors.white)),
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Colors.white24),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+
               // Token balance
               FutureBuilder<WalletSnapshot>(
                 future: _walletFuture,
@@ -257,6 +272,47 @@ class _ListenerProfileScreenState extends State<ListenerProfileScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _editProfile(BuildContext context) async {
+    final controller = TextEditingController(text: widget.currentUser.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Edit profile'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(labelText: 'Display name'),
+          maxLength: 200,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (!context.mounted || name == null || name.isEmpty) return;
+
+    try {
+      await ApiService.instance.updateMe({'name': name});
+      await FirestoreService().updateProfile(name: name);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Profile updated.')),
+      );
+    } on ApiException catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.message), backgroundColor: Colors.redAccent),
+      );
+    }
   }
 
   Widget _statCard(String value, String label, String emoji) {

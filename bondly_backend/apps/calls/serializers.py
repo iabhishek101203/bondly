@@ -15,7 +15,8 @@ class CallSessionSerializer(serializers.ModelSerializer):
             'caller_uid', 'caller_name',
             'callee_uid', 'callee_name',
             'call_type', 'status',
-            'started_at', 'ended_at', 'duration_seconds',
-            'tokens_deducted', 'tokens_earned',
+            'started_at', 'connected_at', 'ended_at', 'duration_seconds',
+            'caller_joined_at', 'callee_joined_at',
+            'tokens_deducted', 'tokens_earned', 'billing_status',
         ]
         read_only_fields = fields

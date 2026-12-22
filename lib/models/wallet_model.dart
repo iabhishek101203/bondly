@@ -1,9 +1,15 @@
 class WalletSnapshot {
+  static const double defaultCurrencyPerToken = 0.50;
+  static const int defaultMinimumWithdrawalTokens = 1000;
+  static const int defaultSpeakerSharePercent = 50;
+
   final String status;
   final int? tokenBalance;
   final int? earningBalance;
   final int? totalWithdrawnTokens;
   final double currencyPerToken;
+  final int minimumWithdrawalTokens;
+  final int speakerSharePercent;
 
   const WalletSnapshot({
     required this.status,
@@ -11,9 +17,17 @@ class WalletSnapshot {
     required this.earningBalance,
     required this.totalWithdrawnTokens,
     required this.currencyPerToken,
+    this.minimumWithdrawalTokens = defaultMinimumWithdrawalTokens,
+    this.speakerSharePercent = defaultSpeakerSharePercent,
   });
 
   bool get isActive => status == 'active';
+
+  double tokensToInr(int tokens) => tokens * currencyPerToken;
+
+  String formatInr(int tokens) => '₹${tokensToInr(tokens).toStringAsFixed(2)}';
+
+  String get minimumWithdrawalInrLabel => formatInr(minimumWithdrawalTokens);
 
   factory WalletSnapshot.fromJson(Map<String, dynamic> json) {
     return WalletSnapshot(
@@ -22,7 +36,14 @@ class WalletSnapshot {
       earningBalance: (json['earning_balance'] as num?)?.toInt(),
       totalWithdrawnTokens: (json['total_withdrawn_tokens'] as num?)?.toInt(),
       currencyPerToken:
-          double.tryParse(json['currency_per_token']?.toString() ?? '') ?? 0.5,
+          double.tryParse(json['currency_per_token']?.toString() ?? '') ??
+              defaultCurrencyPerToken,
+      minimumWithdrawalTokens:
+          (json['minimum_withdrawal_tokens'] as num?)?.toInt() ??
+              defaultMinimumWithdrawalTokens,
+      speakerSharePercent:
+          (json['speaker_share_percent'] as num?)?.toInt() ??
+              defaultSpeakerSharePercent,
     );
   }
 }
