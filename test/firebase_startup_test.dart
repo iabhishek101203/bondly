@@ -5,7 +5,10 @@ void main() {
   testWidgets('shows setup guidance when Firebase is unavailable', (
     tester,
   ) async {
-    await tester.pumpWidget(const MyApp(firebaseReady: false));
+    await tester.pumpWidget(const MyApp(
+      firebaseReady: false,
+      apiConfigured: true,
+    ));
 
     expect(find.text('Firebase is not configured'), findsOneWidget);
     expect(
@@ -15,5 +18,18 @@ void main() {
       ),
       findsOneWidget,
     );
+  });
+
+  testWidgets('shows API configuration error when API URL is missing', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MyApp(
+      firebaseReady: true,
+      apiConfigured: false,
+      apiError: 'API URL not configured.',
+    ));
+
+    expect(find.text('API Configuration Error'), findsOneWidget);
+    expect(find.text('API URL not configured.'), findsOneWidget);
   });
 }

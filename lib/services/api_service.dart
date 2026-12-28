@@ -13,14 +13,39 @@ import 'package:http/http.dart' as http;
 import '../models/wallet_model.dart';
 
 // ── Base URL ─────────────────────────────────────────────────────────
-// Replace with your EC2 Elastic IP or domain.
+// Must be set at build time via --dart-define=BONDLY_API_URL=...
 // For Flutter Web running locally, use http://localhost:8000
 // For Android emulator, use http://10.0.2.2:8000
+// For physical device with ADB reverse, use http://127.0.0.1:8000
+// For physical device on same network, use http://<host-ip>:8000
 // For production, use https://YOUR_DOMAIN
 const String _kBaseUrl = String.fromEnvironment(
   'BONDLY_API_URL',
-  defaultValue: 'http://YOUR_EC2_ELASTIC_IP:8000',
+  defaultValue: '',
 );
+
+/// Validates that API URL is configured and not a placeholder.
+/// Throws [StateError] if URL is missing or invalid.
+String get _validatedBaseUrl {
+  if (_kBaseUrl.isEmpty) {
+    throw StateError(
+      'BONDLY_API_URL must be set at build time. '
+      'Example: flutter run --dart-define=BONDLY_API_URL=http://10.0.2.2:8000'
+    );
+  }
+  // Allow localhost/127.0.0.1 in debug mode only
+  if (kDebugMode) {
+    return _kBaseUrl;
+  }
+  // In release mode, require HTTPS
+  if (!_kBaseUrl.startsWith('https://')) {
+    throw StateError(
+      'BONDLY_API_URL must use HTTPS in release builds. '
+      'Current value: $_kBaseUrl'
+    );
+  }
+  return _kBaseUrl;
+}
 
 /// Builds the JSON body for POST /api/payments/create-order/.
 ///
@@ -88,7 +113,7 @@ class ApiService {
     Map<String, dynamic>? body,
     bool requiresAuth = true,
   }) async {
-    final uri = Uri.parse('$_kBaseUrl$path');
+    final uri = Uri.parse('$_validatedBaseUrl$path');
     final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'application/json',

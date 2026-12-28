@@ -7,6 +7,25 @@
   "client": [
     {
       "client_info": {
+        "mobilesdk_app_id": "1:359983887164:android:d69550c25ef0831956e439",
+        "android_client_info": {
+          "package_name": "com.bondly.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBeZmFk0Os8fO8VLFTDQYHq2dpA10awM4s"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
         "mobilesdk_app_id": "1:359983887164:android:0ec245fc32f2997556e439",
         "android_client_info": {
           "package_name": "com.example.bondly"

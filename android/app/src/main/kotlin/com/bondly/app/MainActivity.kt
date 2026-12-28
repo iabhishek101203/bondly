@@ -1,4 +1,4 @@
-package com.example.bondly
+package com.bondly.app
 
 import io.flutter.embedding.android.FlutterActivity
 
