@@ -21,6 +21,7 @@ dependencies:
   http: ^1.2.2
   # UI
   cupertino_icons: ^1.0.8
+  razorpay_flutter: ^1.4.7
 
 dev_dependencies:
   flutter_test:

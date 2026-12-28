@@ -1,10 +1,11 @@
-// lib/services/api_service.dart
+﻿// lib/services/api_service.dart
 //
 // Single HTTP client for all Django backend calls.
 // Every request automatically attaches the Firebase ID token.
 // Never hardcodes secrets — base URL is configured via a constant.
 
 import 'dart:convert';
+import 'dart:async';
 import 'dart:math';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart';
@@ -12,14 +13,39 @@ import 'package:http/http.dart' as http;
 import '../models/wallet_model.dart';
 
 // ── Base URL ─────────────────────────────────────────────────────────
-// Replace with your EC2 Elastic IP or domain.
+// Must be set at build time via --dart-define=BONDLY_API_URL=...
 // For Flutter Web running locally, use http://localhost:8000
 // For Android emulator, use http://10.0.2.2:8000
+// For physical device with ADB reverse, use http://127.0.0.1:8000
+// For physical device on same network, use http://<host-ip>:8000
 // For production, use https://YOUR_DOMAIN
 const String _kBaseUrl = String.fromEnvironment(
   'BONDLY_API_URL',
-  defaultValue: 'http://YOUR_EC2_ELASTIC_IP:8000',
+  defaultValue: '',
 );
+
+/// Validates that API URL is configured and not a placeholder.
+/// Throws [StateError] if URL is missing or invalid.
+String get _validatedBaseUrl {
+  if (_kBaseUrl.isEmpty) {
+    throw StateError(
+      'BONDLY_API_URL must be set at build time. '
+      'Example: flutter run --dart-define=BONDLY_API_URL=http://10.0.2.2:8000'
+    );
+  }
+  // Allow localhost/127.0.0.1 in debug mode only
+  if (kDebugMode) {
+    return _kBaseUrl;
+  }
+  // In release mode, require HTTPS
+  if (!_kBaseUrl.startsWith('https://')) {
+    throw StateError(
+      'BONDLY_API_URL must use HTTPS in release builds. '
+      'Current value: $_kBaseUrl'
+    );
+  }
+  return _kBaseUrl;
+}
 
 /// Builds the JSON body for POST /api/payments/create-order/.
 ///
@@ -70,13 +96,12 @@ class ApiService {
 
   /// Returns the current user's Firebase ID token.
   /// Throws [ApiException] if no user is signed in.
-  Future<String> _getIdToken() async {
+  Future<String> _getIdToken({bool forceRefresh = false}) async {
     final user = FirebaseAuth.instance.currentUser;
     if (user == null) {
       throw const ApiException(statusCode: 401, message: 'Not signed in.');
     }
-    // forceRefresh: false — Firebase caches and refreshes automatically
-    final token = await user.getIdToken(false);
+    final token = await user.getIdToken(forceRefresh);
     return token ?? (throw const ApiException(statusCode: 401, message: 'Could not get ID token.'));
   }
 
@@ -88,7 +113,7 @@ class ApiService {
     Map<String, dynamic>? body,
     bool requiresAuth = true,
   }) async {
-    final uri = Uri.parse('$_kBaseUrl$path');
+    final uri = Uri.parse('$_validatedBaseUrl$path');
     final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'application/json',
@@ -100,25 +125,59 @@ class ApiService {
     }
 
     http.Response response;
-    try {
-      switch (method.toUpperCase()) {
-        case 'GET':
-          response = await _http.get(uri, headers: headers);
-        case 'POST':
-          response = await _http.post(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
-        case 'PUT':
-          response = await _http.put(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
-        case 'PATCH':
-          response = await _http.patch(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
-        case 'DELETE':
-          response = await _http.delete(uri, headers: headers);
-        default:
-          throw ApiException(statusCode: 0, message: 'Unknown method: $method');
+    var retriedAfterUnauthorized = false;
+    while (true) {
+      try {
+        switch (method.toUpperCase()) {
+          case 'GET':
+            response = await _http.get(uri, headers: headers)
+                .timeout(const Duration(seconds: 30));
+          case 'POST':
+            response = await _http.post(
+              uri,
+              headers: headers,
+              body: body != null ? jsonEncode(body) : null,
+            ).timeout(const Duration(seconds: 30));
+          case 'PUT':
+            response = await _http.put(
+              uri,
+              headers: headers,
+              body: body != null ? jsonEncode(body) : null,
+            ).timeout(const Duration(seconds: 30));
+          case 'PATCH':
+            response = await _http.patch(
+              uri,
+              headers: headers,
+              body: body != null ? jsonEncode(body) : null,
+            ).timeout(const Duration(seconds: 30));
+          case 'DELETE':
+            response = await _http.delete(uri, headers: headers)
+                .timeout(const Duration(seconds: 30));
+          default:
+            throw ApiException(statusCode: 0, message: 'Unknown method: $method');
+        }
+      } on TimeoutException {
+        throw const ApiException(
+          statusCode: 408,
+          message: 'Request timed out. Please try again.',
+        );
+      } catch (e) {
+        if (e is ApiException) rethrow;
+        debugPrint('[ApiService] Network error: $e');
+        throw ApiException(statusCode: 0, message: 'Network error: $e');
       }
-    } catch (e) {
-      if (e is ApiException) rethrow;
-      debugPrint('[ApiService] Network error: $e');
-      throw ApiException(statusCode: 0, message: 'Network error: $e');
+
+      if (
+        requiresAuth &&
+        response.statusCode == 401 &&
+        !retriedAfterUnauthorized
+      ) {
+        retriedAfterUnauthorized = true;
+        final refreshedToken = await _getIdToken(forceRefresh: true);
+        headers['Authorization'] = 'Bearer $refreshedToken';
+        continue;
+      }
+      break;
     }
 
     return _handleResponse(response);
@@ -141,6 +200,7 @@ class ApiService {
 
     switch (response.statusCode) {
       case 400: throw ApiException(statusCode: 400, message: message, errors: errors);
+      case 408: throw ApiException(statusCode: 408, message: 'Request timed out. Please try again.');
       case 401: throw ApiException(statusCode: 401, message: 'Unauthorised. Please sign in again.');
       case 403: throw ApiException(statusCode: 403, message: message.isNotEmpty ? message : 'Forbidden.');
       case 404: throw ApiException(statusCode: 404, message: message.isNotEmpty ? message : 'Not found.');
@@ -160,6 +220,10 @@ class ApiService {
   /// PUT /api/users/me/
   Future<Map<String, dynamic>> updateMe(Map<String, dynamic> data) =>
       _request('PUT', '/api/users/me/', body: data);
+
+  /// POST /api/users/me/speaker-request/
+  Future<Map<String, dynamic>> requestSpeakerAccess() =>
+      _request('POST', '/api/users/me/speaker-request/');
 
   /// GET /api/users/`<uid>`/
   Future<Map<String, dynamic>> getUser(String firebaseUid) =>
@@ -257,19 +321,25 @@ class ApiService {
         if (channelName != null) 'channel_name': channelName,
       });
 
+  /// POST join endpoint for the call session ID.
+  Future<Map<String, dynamic>> joinCall(int sessionId) =>
+      _request('POST', '/api/calls/$sessionId/join/');
+
+  /// POST connect status endpoint for the call session ID.
+  /// Compatibility status endpoint; does not create connection evidence.
+  Future<Map<String, dynamic>> connectCall(int sessionId) =>
+      _request('POST', '/api/calls/$sessionId/connect/');
+
   /// POST /api/calls/`<id>`/end/
   Future<Map<String, dynamic>> endCall(
     int sessionId, {
-    int durationSeconds = 0,
-    int tokensDeducted = 0,
-    int tokensEarned = 0,
+    String reason = 'completed',
     String firestoreCallId = '',
   }) =>
       _request('POST', '/api/calls/$sessionId/end/', body: {
-        'duration_seconds': durationSeconds,
-        'tokens_deducted': tokensDeducted,
-        'tokens_earned': tokensEarned,
-        'firestore_call_id': firestoreCallId,
+        'reason': reason,
+        if (firestoreCallId.isNotEmpty)
+          'firestore_call_id': firestoreCallId,
       });
 
   /// GET /api/calls/recent/
@@ -312,6 +382,13 @@ class ApiService {
         'razorpay_order_id': razorpayOrderId,
         'razorpay_payment_id': razorpayPaymentId,
         'razorpay_signature': razorpaySignature,
+      });
+
+  Future<Map<String, dynamic>> cancelPayment({
+    required String razorpayOrderId,
+  }) =>
+      _request('POST', '/api/payments/cancel/', body: {
+        'razorpay_order_id': razorpayOrderId,
       });
 
   /// GET /api/payments/history/

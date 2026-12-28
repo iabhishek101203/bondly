@@ -1,7 +1,8 @@
 // lib/screens/home_screen.dart
-// Routes to ListenerHome or SpeakerDashboard based on user role
+// Routes to ListenerHome or SpeakerDashboard based on authoritative Django role
 
 import 'package:flutter/material.dart';
+import '../services/api_service.dart';
 import '../services/firestore_service.dart';
 import '../models/user_model.dart';
 import 'listener/listener_home.dart';
@@ -16,11 +17,36 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final FirestoreService _firestoreService = FirestoreService();
+  String? _authoritativeRole;
+  bool _roleLoading = true;
 
   @override
   void initState() {
     super.initState();
     _firestoreService.setOnlineStatus(true);
+    _loadAuthoritativeRole();
+  }
+
+  Future<void> _loadAuthoritativeRole() async {
+    try {
+      final response = await ApiService.instance.getMe();
+      final data = response['data'];
+      final role = data is Map ? data['role']?.toString() : null;
+      if (mounted) {
+        setState(() {
+          _authoritativeRole = (role == 'speaker') ? 'speaker' : 'listener';
+          _roleLoading = false;
+        });
+      }
+    } catch (_) {
+      // Fail closed to listener if backend role cannot be verified.
+      if (mounted) {
+        setState(() {
+          _authoritativeRole = 'listener';
+          _roleLoading = false;
+        });
+      }
+    }
   }
 
   @override
@@ -34,7 +60,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return StreamBuilder<UserModel?>(
       stream: _firestoreService.getCurrentUserStream(),
       builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.waiting) {
+        if (snapshot.connectionState == ConnectionState.waiting || _roleLoading) {
           return const Scaffold(
             backgroundColor: AppColors.background,
             body: Center(child: CircularProgressIndicator(color: AppColors.primaryPink)),
@@ -49,11 +75,35 @@ class _HomeScreenState extends State<HomeScreen> {
           );
         }
 
-        // Route based on role
-        if (user.isSpeaker) {
-          return SpeakerDashboard(currentUser: user);
+        final effectiveRole = _authoritativeRole ?? 'listener';
+        final routedUser = user.role == effectiveRole
+            ? user
+            : UserModel(
+                uid: user.uid,
+                name: user.name,
+                email: user.email,
+                phone: user.phone,
+                role: effectiveRole,
+                gender: user.gender,
+                preference: user.preference,
+                kycStatus: user.kycStatus,
+                interests: user.interests,
+                isOnline: user.isOnline,
+                isLive: user.isLive,
+                isFavoriteSpeaker: user.isFavoriteSpeaker,
+                rating: user.rating,
+                totalCalls: user.totalCalls,
+                totalMinutes: user.totalMinutes,
+                favoriteUids: user.favoriteUids,
+                followers: user.followers,
+                currentRoomId: user.currentRoomId,
+              );
+
+        // Route based on authoritative Django role
+        if (routedUser.isSpeaker) {
+          return SpeakerDashboard(currentUser: routedUser);
         } else {
-          return ListenerHome(currentUser: user);
+          return ListenerHome(currentUser: routedUser);
         }
       },
     );

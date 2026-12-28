@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from apps.users.models import BondlyUser, DailyRewardLog
 from .catalog import GIFT_CATALOG
+from .constants import split_speaker_and_platform, tokens_to_inr
 from .models import (
     Wallet, WalletOperation, WalletReconciliation, WalletTransaction,
 )
@@ -216,13 +217,21 @@ class WalletService:
         with transaction.atomic():
             existing = WalletOperation.objects.filter(idempotency_key=key).first()
             if existing:
-                if existing.counterparty_id != speaker.pk or existing.metadata.get('gift_id') != gift_id:
+                if (
+                    existing.counterparty_id != speaker.pk
+                    or existing.metadata.get('gift_id') != gift_id
+                    or existing.metadata.get('room_id') != room_id
+                ):
                     raise DuplicateIdempotencyKey('Idempotency key belongs to a different gift.')
                 return existing
             wallets = _lock_wallets(sender, speaker)
             existing = WalletOperation.objects.filter(idempotency_key=key).first()
             if existing:
-                if existing.counterparty_id != speaker.pk or existing.metadata.get('gift_id') != gift_id:
+                if (
+                    existing.counterparty_id != speaker.pk
+                    or existing.metadata.get('gift_id') != gift_id
+                    or existing.metadata.get('room_id') != room_id
+                ):
                     raise DuplicateIdempotencyKey('Idempotency key belongs to a different gift.')
                 return existing
             sender_wallet = wallets[sender.pk]
@@ -231,7 +240,7 @@ class WalletService:
             _require_active(speaker_wallet)
             if sender_wallet.token_balance < gift['tokens']:
                 raise InsufficientBalance('Insufficient token balance.')
-            speaker_share = gift['tokens'] // 2
+            speaker_share, platform_commission = split_speaker_and_platform(gift['tokens'])
             operation = _create_operation(
                 sender, WalletOperation.Kind.GIFT, key,
                 counterparty=speaker,
@@ -242,12 +251,77 @@ class WalletService:
                     'gift_emoji': gift['emoji'],
                     'tokens': gift['tokens'],
                     'speaker_share': speaker_share,
+                    'platform_commission': platform_commission,
                     'room_id': room_id,
                 },
             )
             _record_entry(operation, sender_wallet, token_delta=-gift['tokens'])
             _record_entry(operation, speaker_wallet, earning_delta=speaker_share)
             return operation
+
+    @staticmethod
+    def charge_call(*, session, gross_tokens, allow_partial=True):
+        """Atomically debit caller and credit callee for a completed call session.
+
+        Idempotent on `call:<session.pk>`. When `allow_partial=True` (used by
+        call termination), settles up to the caller's available token_balance so
+        balances never go negative and completed sessions never remain unclosed.
+        """
+        if gross_tokens <= 0 or session.caller is None or session.callee is None:
+            return None, 0, 0
+        if session.caller_id == session.callee_id:
+            return None, 0, 0
+
+        key = f'call:{session.pk}'
+        with transaction.atomic():
+            existing = WalletOperation.objects.filter(idempotency_key=key).first()
+            if existing:
+                return (
+                    existing,
+                    int(existing.metadata.get('tokens_deducted', 0)),
+                    int(existing.metadata.get('speaker_share', 0)),
+                )
+            wallets = _lock_wallets(session.caller, session.callee)
+            existing = WalletOperation.objects.filter(idempotency_key=key).first()
+            if existing:
+                return (
+                    existing,
+                    int(existing.metadata.get('tokens_deducted', 0)),
+                    int(existing.metadata.get('speaker_share', 0)),
+                )
+            caller_wallet = wallets[session.caller_id]
+            callee_wallet = wallets[session.callee_id]
+            _require_active(caller_wallet)
+            _require_active(callee_wallet)
+
+            if caller_wallet.token_balance < gross_tokens and not allow_partial:
+                raise InsufficientBalance('Insufficient token balance for call.')
+
+            charged = min(caller_wallet.token_balance, gross_tokens)
+            if charged <= 0:
+                return None, 0, 0
+
+            speaker_share, platform_commission = split_speaker_and_platform(charged)
+            operation = _create_operation(
+                session.caller,
+                WalletOperation.Kind.CALL_CHARGE,
+                key,
+                counterparty=session.callee,
+                reference_id=str(session.pk),
+                metadata={
+                    'session_id': session.pk,
+                    'channel_name': session.channel_name,
+                    'call_type': session.call_type,
+                    'duration_seconds': session.duration_seconds,
+                    'gross_tokens': gross_tokens,
+                    'tokens_deducted': charged,
+                    'speaker_share': speaker_share,
+                    'platform_commission': platform_commission,
+                },
+            )
+            _record_entry(operation, caller_wallet, token_delta=-charged)
+            _record_entry(operation, callee_wallet, earning_delta=speaker_share)
+            return operation, charged, speaker_share
 
     @staticmethod
     def claim_daily_reward(*, user):
@@ -308,7 +382,7 @@ class WalletService:
             withdrawal = Withdrawal.objects.create(
                 user=user,
                 token_amount=token_amount,
-                inr_amount=Decimal(token_amount) * Decimal('0.50'),
+                inr_amount=tokens_to_inr(token_amount),
                 idempotency_key=idempotency_key,
                 wallet_operation=operation,
                 **bank_details,
@@ -325,6 +399,8 @@ class WalletService:
                 return locked
             if locked.status in (Withdrawal.Status.FAILED, Withdrawal.Status.CANCELLED):
                 raise WalletError('A failed or cancelled withdrawal cannot be completed.')
+            if locked.status != Withdrawal.Status.PROCESSING:
+                raise WalletError('A withdrawal must be marked processing before completion.')
             wallet = _lock_wallets(locked.user)[locked.user_id]
             operation_key = f'withdrawal-complete:{locked.pk}'
             operation = _create_operation(

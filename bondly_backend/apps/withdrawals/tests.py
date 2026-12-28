@@ -21,6 +21,7 @@ def make_speaker(uid='uid_w001', kyc_status='approved'):
         KycRequest.objects.create(
             user=user,
             status=KycRequest.Status.APPROVED,
+            account_holder_name='Speaker Kumar',
             bank_name='SBI',
             bank_account_last4='1234',
             ifsc_code='SBIN0001234',
@@ -102,7 +103,7 @@ class WithdrawalRequestTest(TestCase):
         self.assertEqual(response.status_code, 403)
 
     def test_approved_kyc_with_blank_bank_details_blocks_withdrawal(self):
-        legacy = make_speaker(uid='uid_w_blankbank')
+        legacy = make_speaker(uid='uid_w_blankbank', kyc_status='none')
         # Legacy approved record whose mandatory bank fields are blank —
         # created via ORM to prove the eligibility gate does not trust the
         # approval flag alone.
@@ -123,6 +124,38 @@ class WithdrawalRequestTest(TestCase):
             data=json.dumps({
                 'token_amount': 1000,
                 'idempotency_key': 'withdrawal-blankbank-1',
+            }),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 403)
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.earning_balance, 2000)
+        self.assertFalse(Withdrawal.objects.filter(user=legacy).exists())
+
+    def test_approved_kyc_with_blank_holder_or_bad_ifsc_blocks_withdrawal(self):
+        legacy = make_speaker(uid='uid_w_badifsc', kyc_status='none')
+        KycRequest.objects.create(
+            user=legacy,
+            status=KycRequest.Status.APPROVED,
+            pan_number='ABCDE1234F',
+            account_holder_name='   ',
+            bank_name='SBI',
+            bank_account_last4='1234',
+            ifsc_code='INVALID',
+        )
+        legacy.kyc_status = 'approved'
+        legacy.save(update_fields=['kyc_status'])
+        wallet = Wallet.objects.create(
+            user=legacy, status=Wallet.Status.ACTIVE, earning_balance=2000,
+        )
+        client = auth_client(legacy)
+
+        response = client.post(
+            '/api/withdrawals/request/',
+            data=json.dumps({
+                'token_amount': 1000,
+                'idempotency_key': 'withdrawal-badifsc-1',
             }),
             content_type='application/json',
         )

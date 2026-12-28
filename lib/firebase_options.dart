@@ -52,28 +52,26 @@ class DefaultFirebaseOptions {
 
   static const FirebaseOptions android = FirebaseOptions(
     apiKey: 'AIzaSyBeZmFk0Os8fO8VLFTDQYHq2dpA10awM4s',
-    appId: '1:359983887164:android:0ec245fc32f2997556e439',
+    appId: '1:359983887164:android:d69550c25ef0831956e439',
     messagingSenderId: '359983887164',
     projectId: 'bondly-app-dev-2026-677e5',
     storageBucket: 'bondly-app-dev-2026-677e5.firebasestorage.app',
   );
-
   static const FirebaseOptions ios = FirebaseOptions(
     apiKey: 'AIzaSyAiJpU0uh5s-xBLLCtfy4Xz_ypd7ZVfMAk',
     appId: '1:359983887164:ios:a599518fe0d6a5f156e439',
     messagingSenderId: '359983887164',
     projectId: 'bondly-app-dev-2026-677e5',
     storageBucket: 'bondly-app-dev-2026-677e5.firebasestorage.app',
-    iosBundleId: 'com.example.bondly',
+    iosBundleId: 'com.bondly.app',
   );
-
   static const FirebaseOptions macos = FirebaseOptions(
     apiKey: 'AIzaSyAiJpU0uh5s-xBLLCtfy4Xz_ypd7ZVfMAk',
     appId: '1:359983887164:ios:a599518fe0d6a5f156e439',
     messagingSenderId: '359983887164',
     projectId: 'bondly-app-dev-2026-677e5',
     storageBucket: 'bondly-app-dev-2026-677e5.firebasestorage.app',
-    iosBundleId: 'com.example.bondly',
+    iosBundleId: 'com.bondly.app',
   );
 
   static const FirebaseOptions windows = FirebaseOptions(

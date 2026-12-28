@@ -19,6 +19,7 @@ from .models import Withdrawal
 from .serializers import WithdrawalSerializer, WithdrawalRequestSerializer
 from apps.users.models import BondlyUser
 from apps.kyc.models import KycRequest
+from apps.kyc.validators import is_kyc_bank_details_valid, masked_bank_details
 from apps.wallet.services import (
     DuplicateIdempotencyKey, InsufficientBalance, WalletError,
     WalletNotActive, WalletService,
@@ -38,30 +39,24 @@ def _error(message, errors=None, status_code=status.HTTP_400_BAD_REQUEST):
 def _get_kyc_bank_details(user: BondlyUser):
     """Return payout bank details from the user's APPROVED KYC record.
 
-    Completeness is verified independently of the KYC approval flag so that a
-    legacy approved record with blank mandatory bank fields can never reach
-    payout reservation. Only masked values (last-4, IFSC, bank name, UPI id)
-    are ever returned or logged — never full account numbers.
+    Completeness and format validity are verified independently of the KYC
+    approval flag so that a legacy approved record with blank or malformed
+    mandatory bank fields can never reach payout reservation. Only masked
+    values (last-4, IFSC, bank name, holder name, UPI id) are returned;
+    full account numbers are never stored, returned, or logged.
     """
     try:
         kyc = KycRequest.objects.get(user=user, status=KycRequest.Status.APPROVED)
     except KycRequest.DoesNotExist:
         return None
 
-    details = {
-        'bank_name':          (kyc.bank_name or '').strip(),
-        'bank_account_last4': (kyc.bank_account_last4 or '').strip(),
-        'ifsc_code':          (kyc.ifsc_code or '').strip(),
-        'upi_id':             (kyc.upi_id or '').strip(),
-    }
-    if not details['bank_account_last4'] or not details['ifsc_code'] \
-            or not details['bank_name']:
+    if not is_kyc_bank_details_valid(kyc):
         logger.warning(
-            'Approved KYC lacks mandatory bank details; withdrawal blocked: '
+            'Approved KYC lacks valid mandatory bank details; withdrawal blocked: '
             'user=%s', user.firebase_uid,
         )
         return None
-    return details
+    return masked_bank_details(kyc)
 
 
 # ── POST /api/withdrawals/request/ ───────────────────────────────────

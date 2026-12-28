@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock
 from django.test import TestCase
 from rest_framework.test import APIClient
 from apps.users.models import BondlyUser
-from apps.payments.models import Payment
+from apps.payments.models import Payment, RazorpayWebhookEvent
 from apps.wallet.models import Wallet
 
 
@@ -246,3 +246,299 @@ class VerifyPaymentTest(TestCase):
         self.payment.refresh_from_db()
         self.assertEqual(self.payment.status, Payment.Status.CREATED)
         self.assertFalse(self.payment.tokens_credited)
+
+    @patch('apps.payments.views._get_razorpay_client')
+    @patch('apps.payments.views._verify_razorpay_signature', return_value=True)
+    def test_authorized_payment_marks_pending_without_credit(self, mock_sig, mock_client):
+        rz = MagicMock()
+        rz.payment.fetch.return_value = {
+            'id': 'pay_auth_001',
+            'order_id': 'order_verify_001',
+            'amount': 9900,
+            'currency': 'INR',
+            'status': 'authorized',
+        }
+        mock_client.return_value = rz
+
+        response = self.client.post(
+            '/api/payments/verify/',
+            data=json.dumps({
+                'razorpay_order_id': 'order_verify_001',
+                'razorpay_payment_id': 'pay_auth_001',
+                'razorpay_signature': 'valid',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(response.json()['data']['pending'])
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertFalse(self.payment.tokens_credited)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 0)
+
+    @patch('apps.payments.views._get_razorpay_client')
+    @patch('apps.payments.views._verify_razorpay_signature', return_value=True)
+    def test_failed_gateway_payment_marks_failed_without_credit(self, mock_sig, mock_client):
+        rz = MagicMock()
+        rz.payment.fetch.return_value = {
+            'id': 'pay_fail_001',
+            'order_id': 'order_verify_001',
+            'amount': 9900,
+            'currency': 'INR',
+            'status': 'failed',
+        }
+        mock_client.return_value = rz
+
+        response = self.client.post(
+            '/api/payments/verify/',
+            data=json.dumps({
+                'razorpay_order_id': 'order_verify_001',
+                'razorpay_payment_id': 'pay_fail_001',
+                'razorpay_signature': 'valid',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.FAILED)
+        self.assertFalse(self.payment.tokens_credited)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 0)
+    def test_cancel_marks_order_cancelled(self):
+        response = self.client.post(
+            '/api/payments/cancel/',
+            data=json.dumps({'razorpay_order_id': 'order_verify_001'}),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.CANCELLED)
+
+    def test_cancel_cannot_change_authorized_or_captured_payment(self):
+        self.payment.status = Payment.Status.PENDING
+        self.payment.razorpay_payment_id = 'pay_already_authorized'
+        self.payment.save(update_fields=['status', 'razorpay_payment_id'])
+
+        response = self.client.post(
+            '/api/payments/cancel/',
+            data=json.dumps({'razorpay_order_id': 'order_verify_001'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.PENDING)
+        self.assertEqual(response.json()['data']['status'], Payment.Status.PENDING)
+
+    def test_wrong_order_id_is_not_owned(self):
+        response = self.client.post(
+            '/api/payments/verify/',
+            data=json.dumps({
+                'razorpay_order_id': 'order_wrong',
+                'razorpay_payment_id': 'pay_test_wrong',
+                'razorpay_signature': 'invalid',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(response.status_code, 404)
+
+    @patch('apps.payments.views._gateway_payment_matches', return_value=True)
+    @patch('apps.payments.views._verify_razorpay_signature', return_value=True)
+    def test_duplicate_payment_id_cannot_be_assigned_to_two_orders(
+        self, mock_signature, mock_gateway,
+    ):
+        other = Payment.objects.create(
+            user=self.user,
+            razorpay_order_id='order_verify_002',
+            package_id='basic',
+            tokens=120,
+            bonus_tokens=10,
+            amount_paise=9900,
+        )
+        payload = {
+            'razorpay_order_id': 'order_verify_001',
+            'razorpay_payment_id': 'pay_duplicate_1',
+            'razorpay_signature': 'valid',
+        }
+        first = self.client.post(
+            '/api/payments/verify/',
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+        self.assertEqual(first.status_code, 200)
+
+        payload['razorpay_order_id'] = 'order_verify_002'
+        second = self.client.post(
+            '/api/payments/verify/',
+            data=json.dumps(payload),
+            content_type='application/json',
+        )
+        self.assertEqual(second.status_code, 409)
+        other.refresh_from_db()
+        self.assertFalse(other.tokens_credited)
+
+
+class WebhookTest(TestCase):
+
+    def setUp(self):
+        self.user = make_user(uid='uid_wh_001')
+        Wallet.objects.create(user=self.user, status=Wallet.Status.ACTIVE)
+        self.payment = Payment.objects.create(
+            user=self.user,
+            razorpay_order_id='order_wh_001',
+            package_id='basic',
+            tokens=120,
+            bonus_tokens=10,
+            amount_paise=9900,
+            status=Payment.Status.CREATED,
+        )
+        self.secret = 'wh_test_secret_123'
+
+    def _post_webhook(self, body_dict, secret=None, signature=None, event_id=None):
+        raw = json.dumps(body_dict).encode('utf-8')
+        if signature is None and secret:
+            signature = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        return self.client.post(
+            '/api/payments/webhook/',
+            data=raw,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE=signature or '',
+            HTTP_X_RAZORPAY_EVENT_ID=event_id or '',
+        )
+
+    def test_unset_webhook_secret_fails_closed_with_503(self):
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=''):
+            resp = self._post_webhook({'event': 'payment.captured'})
+        self.assertEqual(resp.status_code, 503)
+
+    def test_invalid_webhook_signature_rejected_with_400(self):
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            resp = self._post_webhook({'event': 'payment.captured'}, signature='bad-sig')
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 0)
+
+    @patch('apps.payments.views._gateway_payment_matches', return_value=True)
+    def test_captured_webhook_credits_once_and_blocks_duplicate(self, mock_gateway):
+        body = {
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_wh_111',
+                        'order_id': 'order_wh_001',
+                        'amount': 9900,
+                        'currency': 'INR',
+                        'status': 'captured',
+                    }
+                }
+            },
+        }
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            first = self._post_webhook(body, secret=self.secret)
+            second = self._post_webhook(body, secret=self.secret)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()['already_processed'])
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.status, Payment.Status.COMPLETED)
+        self.assertTrue(self.payment.tokens_credited)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 130)
+
+    def test_webhook_amount_mismatch_rejected_without_credit(self):
+        body = {
+            'event': 'payment.captured',
+            'payload': {
+                'payment': {
+                    'entity': {
+                        'id': 'pay_wh_tamper',
+                        'order_id': 'order_wh_001',
+                        'amount': 100,
+                        'currency': 'INR',
+                        'status': 'captured',
+                    }
+                }
+            },
+        }
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            resp = self._post_webhook(body, secret=self.secret)
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 0)
+
+    @patch('apps.payments.views._gateway_payment_matches', return_value=True)
+    def test_duplicate_event_id_is_replay_safe(self, mock_gateway):
+        body = {
+            'event': 'payment.captured',
+            'payload': {'payment': {'entity': {
+                'id': 'pay_wh_event_1',
+                'order_id': 'order_wh_001',
+                'amount': 9900,
+                'currency': 'INR',
+                'status': 'captured',
+            }}},
+        }
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            first = self._post_webhook(
+                body, secret=self.secret, event_id='rz-event-unique-1',
+            )
+            second = self._post_webhook(
+                body, secret=self.secret, event_id='rz-event-unique-1',
+            )
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()['already_processed'])
+        self.assertEqual(RazorpayWebhookEvent.objects.count(), 1)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 130)
+
+    @patch('apps.payments.views._gateway_payment_matches', return_value=True)
+    def test_duplicate_payment_id_for_another_order_is_blocked(self, mock_gateway):
+        other = Payment.objects.create(
+            user=self.user,
+            razorpay_order_id='order_wh_002',
+            package_id='basic',
+            tokens=120,
+            bonus_tokens=10,
+            amount_paise=9900,
+        )
+        body = {
+            'event': 'payment.captured',
+            'payload': {'payment': {'entity': {
+                'id': 'pay_wh_duplicate',
+                'order_id': 'order_wh_001',
+                'amount': 9900,
+                'currency': 'INR',
+                'status': 'captured',
+            }}},
+        }
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            first = self._post_webhook(body, secret=self.secret)
+        self.assertEqual(first.status_code, 200)
+
+        body['payload']['payment']['entity']['order_id'] = 'order_wh_002'
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            second = self._post_webhook(body, secret=self.secret)
+        self.assertEqual(second.status_code, 409)
+        other.refresh_from_db()
+        self.assertFalse(other.tokens_credited)
+
+    def test_failed_and_authorized_webhooks_update_status_without_credit(self):
+        auth_body = {
+            'event': 'payment.authorized',
+            'payload': {'payment': {'entity': {'id': 'pay_wh_auth', 'order_id': 'order_wh_001'}}},
+        }
+        fail_body = {
+            'event': 'payment.failed',
+            'payload': {'payment': {'entity': {'id': 'pay_wh_fail', 'order_id': 'order_wh_001'}}},
+        }
+        with self.settings(RAZORPAY_WEBHOOK_SECRET=self.secret):
+            r1 = self._post_webhook(auth_body, secret=self.secret)
+            self.payment.refresh_from_db()
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(self.payment.status, Payment.Status.PENDING)
+
+            r2 = self._post_webhook(fail_body, secret=self.secret)
+            self.payment.refresh_from_db()
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(self.payment.status, Payment.Status.FAILED)
+
+        self.assertFalse(self.payment.tokens_credited)
+        self.assertEqual(Wallet.objects.get(user=self.user).token_balance, 0)

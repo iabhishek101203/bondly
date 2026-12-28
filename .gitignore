@@ -88,3 +88,6 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Local database backups (never commit)
+*.sqlite3.backup-*

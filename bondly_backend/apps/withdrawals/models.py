@@ -42,6 +42,7 @@ class Withdrawal(models.Model):
     failure_reason = models.TextField(blank=True, default='')
 
     # Bank / UPI details captured at request time (from KYC record)
+    account_holder_name = models.CharField(max_length=120, blank=True, default='')
     bank_name          = models.CharField(max_length=100, blank=True, default='')
     bank_account_last4 = models.CharField(max_length=4,  blank=True, default='')
     ifsc_code          = models.CharField(max_length=11, blank=True, default='')

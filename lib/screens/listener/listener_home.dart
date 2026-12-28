@@ -414,6 +414,25 @@ class _ListenerHomeState extends State<ListenerHome> {
           return const Center(child: CircularProgressIndicator(color: AppColors.primaryPink));
         }
 
+        if (snapshot.hasError) {
+          return Center(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.cloud_off, color: Colors.white54, size: 42),
+                const SizedBox(height: 12),
+                const Text('Could not load live rooms.',
+                    style: TextStyle(color: Colors.white70, fontSize: 14)),
+                const SizedBox(height: 10),
+                TextButton(
+                  onPressed: () => setState(() {}),
+                  child: const Text('Retry', style: TextStyle(color: AppColors.primaryPink)),
+                ),
+              ],
+            ),
+          );
+        }
+
         final rooms = snapshot.data ?? [];
 
         if (rooms.isEmpty) {

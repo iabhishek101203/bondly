@@ -29,6 +29,7 @@ class Payment(models.Model):
         PENDING   = 'pending',   'Pending'
         COMPLETED = 'completed', 'Completed'
         FAILED    = 'failed',    'Failed'
+        CANCELLED = 'cancelled', 'Cancelled'
         REFUNDED  = 'refunded',  'Refunded'
 
     user = models.ForeignKey(
@@ -84,3 +85,21 @@ class Payment(models.Model):
     @property
     def amount_inr(self):
         return self.amount_paise / 100
+
+
+class RazorpayWebhookEvent(models.Model):
+    event_id = models.CharField(max_length=128, unique=True, db_index=True)
+    event = models.CharField(max_length=64)
+    payment = models.ForeignKey(
+        Payment,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='webhook_events',
+    )
+    payload = models.JSONField(default=dict, blank=True)
+    received_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'razorpay_webhook_events'
+        ordering = ['-received_at']

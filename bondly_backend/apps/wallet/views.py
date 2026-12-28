@@ -8,6 +8,11 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from .constants import (
+    CURRENCY_PER_TOKEN,
+    MINIMUM_WITHDRAWAL_TOKENS,
+    SPEAKER_REVENUE_SHARE_PERCENT,
+)
 from .models import WalletOperation, WalletTransaction
 from .services import WalletNotActive, WalletService
 
@@ -35,7 +40,9 @@ def _wallet_data(wallet):
         'token_balance': wallet.token_balance if spendable else None,
         'earning_balance': wallet.earning_balance if spendable else None,
         'total_withdrawn_tokens': wallet.total_withdrawn_tokens if spendable else None,
-        'currency_per_token': '0.50',
+        'currency_per_token': f'{CURRENCY_PER_TOKEN:.2f}',
+        'minimum_withdrawal_tokens': MINIMUM_WITHDRAWAL_TOKENS,
+        'speaker_share_percent': SPEAKER_REVENUE_SHARE_PERCENT,
     }
 
 
@@ -119,8 +126,25 @@ def send_gift(request):
     data = serializer.validated_data
     try:
         speaker = BondlyUser.objects.get(firebase_uid=data['speaker_uid'])
-        if not _is_live_room_for_speaker(data['room_id'], speaker.firebase_uid):
+    except BondlyUser.DoesNotExist:
+        return _error('Speaker not found.', status.HTTP_404_NOT_FOUND)
+
+    gift_key = f"gift:{request.user.pk}:{data['idempotency_key']}"
+    existing = WalletOperation.objects.filter(idempotency_key=gift_key).first()
+    if existing is None:
+        try:
+            is_live = _is_live_room_for_speaker(data['room_id'], speaker.firebase_uid)
+        except Exception:
+            logger.exception('Firestore unavailable while verifying live room %s.', data['room_id'])
+            return _error(
+                'Live room verification is temporarily unavailable.',
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        if not is_live:
             return _error('The selected speaker is not live in this room.', status.HTTP_400_BAD_REQUEST)
+
+    try:
         operation = WalletService.send_gift(
             sender=request.user,
             speaker=speaker,
@@ -128,8 +152,6 @@ def send_gift(request):
             idempotency_key=data['idempotency_key'],
             room_id=data['room_id'],
         )
-    except BondlyUser.DoesNotExist:
-        return _error('Speaker not found.', status.HTTP_404_NOT_FOUND)
     except InsufficientBalance as exc:
         return _error(str(exc), status.HTTP_409_CONFLICT)
     except (InvalidGift, WalletNotActive, WalletError) as exc:

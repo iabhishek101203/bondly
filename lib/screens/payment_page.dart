@@ -1,20 +1,23 @@
 // lib/screens/payment_page.dart
 //
-// Secure payment flow using Razorpay server-side order creation.
+// Secure payment flow using Razorpay server-side order creation and SDK checkout.
 //
 // Flow:
-//   1. Flutter → POST /api/payments/create-order/ → gets Razorpay order_id
-//   2. Flutter → Razorpay SDK checkout (user pays on Razorpay UI)
-//   3. Razorpay → POST /api/payments/webhook/ (server-to-server, primary path)
-//   4. Flutter → POST /api/payments/verify/   (client fallback, HMAC verified)
-//   5. Django verifies signature → credits tokens in the server wallet ledger
+//   1. Flutter -> POST /api/payments/create-order/ -> gets Razorpay order_id
+//   2. Flutter -> Razorpay SDK checkout (user pays on Razorpay UI)
+//   3. Razorpay -> POST /api/payments/webhook/ (server-to-server, primary path)
+//   4. Flutter -> POST /api/payments/verify/   (client verification, HMAC + gateway check)
+//   5. Django verifies signature + captured payment -> credits tokens in wallet ledger
 //
-// Flutter NEVER sends payment amounts or token credits — Django derives both
-// from its own package catalog after verification. Razorpay SDK checkout is
-// NOT yet integrated (see the stub block in _onPay).
+// Flutter NEVER sends payment amounts or token credits and NEVER shows success
+// without backend verification confirming token credit.
 
+import 'dart:async';
 import 'package:bondly/utils/token_package.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:razorpay_flutter/razorpay_flutter.dart';
 import '../utils/colors.dart';
 import '../services/api_service.dart';
 
@@ -29,6 +32,7 @@ class PaymentPage extends StatefulWidget {
 
 class _PaymentPageState extends State<PaymentPage> {
   final ApiService _api = ApiService.instance;
+  late final Razorpay _razorpay;
 
   int _selectedMethod = 0; // 0=UPI, 1=Card, 2=Netbanking
   bool _isProcessing = false;
@@ -37,6 +41,7 @@ class _PaymentPageState extends State<PaymentPage> {
   /// Reused across retries until an order is successfully created, so a
   /// retried tap resumes the same server order instead of creating a new one.
   String? _pendingOrderKey;
+  String? _activeOrderId;
 
   final List<Map<String, dynamic>> _paymentMethods = [
     {'icon': Icons.account_balance_wallet_outlined, 'label': 'UPI'},
@@ -44,93 +49,148 @@ class _PaymentPageState extends State<PaymentPage> {
     {'icon': Icons.account_balance_outlined,        'label': 'Netbanking'},
   ];
 
-  // ── Step 1: Create order on Django ──────────────────────────────────
+  bool get _supportsNativeRazorpay =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  @override
+  void initState() {
+    super.initState();
+    _razorpay = Razorpay();
+    _razorpay.on(Razorpay.EVENT_PAYMENT_SUCCESS, _handleRazorpaySuccessEvent);
+    _razorpay.on(Razorpay.EVENT_PAYMENT_ERROR, _handleRazorpayErrorEvent);
+    _razorpay.on(Razorpay.EVENT_EXTERNAL_WALLET, _handleExternalWalletEvent);
+  }
+
+  @override
+  void dispose() {
+    _razorpay.clear();
+    super.dispose();
+  }
+
+  // ── Step 1: Create order on Django and launch Razorpay SDK ───────────
   Future<void> _onPay() async {
+    if (!_supportsNativeRazorpay) {
+      _handleError('Razorpay checkout is only available on Android and iOS devices.');
+      return;
+    }
+
     setState(() {
       _isProcessing = true;
       _errorMessage = null;
     });
 
     try {
-      // 1. Create Razorpay order via Django.
-      //    Only the package id and an idempotency key are sent — Django
-      //    prices the order and the token credit from its own catalog.
       final orderResponse = await _api.createPaymentOrder(
         packageId: widget.package.id,
         idempotencyKey: _pendingOrderKey ??= ApiService.newIdempotencyKey(),
       );
       _pendingOrderKey = null; // order created; a later purchase gets a fresh key
 
-      final orderData   = orderResponse['data'] as Map<String, dynamic>;
-      final orderId     = orderData['order_id']  as String;
-      final djangoPayId = orderData['payment_id'] as int; // Django record ID
+      final orderData = Map<String, dynamic>.from(orderResponse['data'] as Map);
+      final orderId = (orderData['order_id'] as String? ?? '').trim();
+      final keyId = (orderData['key_id'] as String? ?? '').trim();
+      final amount = (orderData['amount'] as num?)?.toInt() ?? 0;
+      final currency = (orderData['currency'] as String? ?? 'INR').trim();
 
-      // 2. Launch Razorpay SDK checkout
-      // NOTE: razorpay_flutter package not yet in pubspec.yaml.
-      // Uncomment and add razorpay_flutter: ^1.3.6 to pubspec.yaml to enable.
-      //
-      // final razorpay = Razorpay();
-      // razorpay.on(Razorpay.EVENT_PAYMENT_SUCCESS, (PaymentSuccessResponse r) {
-      //   _onRazorpaySuccess(r.orderId!, r.paymentId!, r.signature!, djangoPayId);
-      // });
-      // razorpay.on(Razorpay.EVENT_PAYMENT_ERROR, (PaymentFailureResponse r) {
-      //   _onRazorpayError(r.message ?? 'Payment failed');
-      // });
-      // razorpay.open({
-      //   'key':         orderData['key_id'],
-      //   'order_id':    orderId,
-      //   'amount':      orderData['amount'],
-      //   'currency':    'INR',
-      //   'name':        'Bondly',
-      //   'description': '${widget.package.totalTokens} Tokens',
-      //   'prefill': {'contact': '', 'email': ''},
-      //   'theme': {'color': '#E94057'},
-      // });
+      if (orderId.isEmpty || keyId.isEmpty || amount <= 0) {
+        _handleError('Payment gateway is not configured on the server.');
+        return;
+      }
 
-      // ── TEMPORARY: simulate payment success for testing ─────────────
-      // Remove this block once razorpay_flutter is integrated.
-      await Future.delayed(const Duration(seconds: 2));
-      if (!mounted) return;
-      _showPendingWebhookDialog(orderId, djangoPayId);
-      // ── END TEMPORARY ───────────────────────────────────────────────
+      _activeOrderId = orderId;
+      final firebaseUser = FirebaseAuth.instance.currentUser;
+      final options = <String, dynamic>{
+        'key': keyId,
+        'order_id': orderId,
+        'amount': amount,
+        'currency': currency,
+        'name': 'Bondly',
+        'description': '${widget.package.totalTokens} Tokens',
+        'prefill': {
+          'email': firebaseUser?.email ?? '',
+          'contact': firebaseUser?.phoneNumber ?? '',
+        },
+        'theme': {'color': '#E94057'},
+      };
 
+      _razorpay.open(options);
     } on ApiException catch (e) {
       _handleError(e.message);
     } catch (e) {
-      _handleError('Unexpected error: $e');
-    } finally {
-      if (mounted) setState(() => _isProcessing = false);
+      _handleError('Could not initiate checkout: $e');
     }
   }
 
-  // ── Step 3: Called by Razorpay SDK on success ────────────────────────
-  // ignore: unused_element
+  void _handleRazorpaySuccessEvent(PaymentSuccessResponse response) {
+    final orderId = (response.orderId ?? _activeOrderId ?? '').trim();
+    final paymentId = (response.paymentId ?? '').trim();
+    final signature = (response.signature ?? '').trim();
+    if (orderId.isEmpty || paymentId.isEmpty || signature.isEmpty) {
+      _handleError('Incomplete Razorpay payment response. Please check payment history.');
+      return;
+    }
+    _onRazorpaySuccess(orderId, paymentId, signature);
+  }
+
+  void _handleRazorpayErrorEvent(PaymentFailureResponse response) {
+    final msg = (response.message ?? '').trim();
+    if (_activeOrderId != null) {
+      unawaited(ApiService.instance.cancelPayment(
+        razorpayOrderId: _activeOrderId!,
+      ).catchError((_) => <String, dynamic>{}));
+    }
+    _onRazorpayError(msg.isNotEmpty ? msg : 'Payment was cancelled or failed.');
+  }
+
+  void _handleExternalWalletEvent(ExternalWalletResponse response) {
+    if (!mounted) return;
+    setState(() => _isProcessing = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('External wallet selected: ${response.walletName ?? 'Wallet'}'),
+      ),
+    );
+  }
+
+  // ── Step 3: Verify payment on Django (never credit client-side) ──────
   Future<void> _onRazorpaySuccess(
     String orderId,
     String paymentId,
     String signature,
-    int djangoPayId,
   ) async {
-    setState(() => _isProcessing = true);
+    if (mounted) setState(() => _isProcessing = true);
     try {
       final result = await _api.verifyPayment(
-        razorpayOrderId:   orderId,
+        razorpayOrderId: orderId,
         razorpayPaymentId: paymentId,
         razorpaySignature: signature,
       );
 
-      final data = result['data'] as Map<String, dynamic>;
-      final tokensAwarded = data['tokens_awarded'] as int? ?? widget.package.totalTokens;
+      final data = Map<String, dynamic>.from(result['data'] as Map);
+      if (data['pending'] == true) {
+        if (mounted) _showPendingConfirmationDialog(orderId);
+        return;
+      }
 
+      final tokensAwarded = (data['tokens_awarded'] as num?)?.toInt() ?? 0;
+      if (tokensAwarded <= 0) {
+        _handleError('Payment verification did not confirm token credit.');
+        return;
+      }
+
+      await _api.getWallet();
       if (mounted) _showSuccessDialog(tokensAwarded);
     } on ApiException catch (e) {
       _handleError('Payment verification failed: ${e.message}');
+    } catch (e) {
+      _handleError('Payment verification failed: $e');
     } finally {
       if (mounted) setState(() => _isProcessing = false);
     }
   }
 
-  // ignore: unused_element
   void _onRazorpayError(String message) {
     _handleError(message);
   }
@@ -195,8 +255,8 @@ class _PaymentPageState extends State<PaymentPage> {
     );
   }
 
-  // ── Pending webhook dialog (shown when Razorpay SDK not yet integrated) ─
-  void _showPendingWebhookDialog(String orderId, int djangoPayId) {
+  // ── Pending capture dialog (payment authorized, awaiting capture) ─────
+  void _showPendingConfirmationDialog(String orderId) {
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -212,13 +272,13 @@ class _PaymentPageState extends State<PaymentPage> {
               child: const Icon(Icons.hourglass_top_rounded, color: Colors.orange, size: 40),
             ),
             const SizedBox(height: 16),
-            const Text('Order Created!',
+            const Text('Payment Pending',
                 style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: AppColors.textDark)),
             const SizedBox(height: 8),
             Text(
               'Order ID: $orderId\n\n'
-              'Razorpay SDK integration is pending.\n'
-              'Add razorpay_flutter to pubspec.yaml to complete checkout.',
+              'Your payment is awaiting confirmation from Razorpay. '
+              'Tokens will be credited automatically once captured.',
               textAlign: TextAlign.center,
               style: const TextStyle(fontSize: 13, color: AppColors.textGrey),
             ),
